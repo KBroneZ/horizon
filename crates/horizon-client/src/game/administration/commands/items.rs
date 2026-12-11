@@ -520,6 +520,7 @@ impl Game<'_> {
             return true;
         };
         let air = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:air".into(),
             count: 0,
             damage: 0,
@@ -651,6 +652,72 @@ impl Game<'_> {
         let stack = stack.filter(|s| s.count > 0 && &*s.item != "minecraft:air");
         self.equipment_slot_accepts(slot, &stack) && self.slot_set(slot, stack)
     }
+    pub(super) fn slot_set_minted_by_command(
+        &mut self,
+        slot: &Slot,
+        mut stack: Option<ItemStack>,
+        original: Option<&ItemStack>,
+    ) -> bool {
+        if !self.provenance_on() || !self.equipment_slot_accepts(slot, &stack) {
+            return self.slot_set_by_command(slot, stack);
+        }
+        let event = stack
+            .as_mut()
+            .and_then(|stack| self.prepare_command_slot_mint(slot, stack, original));
+        self.with_command_mints(slot, event, |game| game.slot_set_by_command(slot, stack))
+    }
+
+    fn with_command_mints(
+        &mut self,
+        slot: &Slot,
+        mints: impl IntoIterator<Item = horizon_core::provenance::Minted>,
+        set: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        fn guest(slot: &Slot) -> Option<u32> {
+            match slot {
+                Slot::Guest(conn, _) => Some(*conn),
+                Slot::ContentItem(parent, ..) => guest(parent),
+                _ => None,
+            }
+        }
+
+        let mut mints = mints.into_iter().peekable();
+        if mints.peek().is_none() {
+            return set(self);
+        }
+        self.observe_give(guest(slot), |game| {
+            let set = set(game);
+            if set {
+                for mint in mints {
+                    game.report_command_mint(Some(mint));
+                }
+            }
+            set
+        })
+    }
+
+    fn prepare_command_slot_mint(
+        &self,
+        slot: &Slot,
+        stack: &mut ItemStack,
+        original: Option<&ItemStack>,
+    ) -> Option<horizon_core::provenance::Minted> {
+        if !self.provenance_on() {
+            return None;
+        }
+        let at = match slot {
+            Slot::Block(pos, _) => *pos,
+            _ => self.source_position().map(|v| v.floor() as i32),
+        };
+        if let Some(old) = original.filter(|old| old.item == stack.item) {
+            stack.stack_id = old.stack_id;
+            let added = stack.count.saturating_sub(old.count);
+            self.prepare_command_mint(stack, at, Some(added))
+        } else {
+            self.prepare_command_mint(stack, at, None)
+        }
+    }
+
     /// Put a stack (or nothing) in a slot; false when the slot cannot take it.
     pub(in crate::game) fn slot_set(&mut self, s: &Slot, stack: Option<ItemStack>) -> bool {
         self.slot_set_with_effects(s, stack, true)
@@ -918,6 +985,7 @@ impl Game<'_> {
             None => (0, None),
         };
         let mut stack = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: id.as_str().into(),
             count,
             damage,
@@ -1042,7 +1110,10 @@ impl Game<'_> {
             }),
             Value::String(id) => match self.fns.store.item_modifiers.get(id).cloned() {
                 Some(f) => self.apply_item_modifier(
-                    ItemModifier { json: &f, snbt: None },
+                    ItemModifier {
+                        json: &f,
+                        snbt: None,
+                    },
                     stack,
                     rng,
                     this,
@@ -1061,7 +1132,9 @@ impl Game<'_> {
                 match m["type"].as_str().unwrap_or("") {
                     "minecraft:sequence" | "sequence" => {
                         #[allow(clippy::manual_try_fold)]
-                        return modifier.field("functions").elements()
+                        return modifier
+                            .field("functions")
+                            .elements()
                             .fold(Some(stack), |s, f| {
                                 self.apply_item_modifier(f, s, rng, this, origin, depth + 1)
                             });
@@ -1140,7 +1213,9 @@ impl Game<'_> {
                     }
                     "minecraft:set_enchantments" => {
                         let add = m["add"].as_bool() == Some(true);
-                        let d = stack.extra.get_or_insert_with(Default::default);
+                        let d = std::sync::Arc::make_mut(
+                            stack.extra.get_or_insert_with(Default::default),
+                        );
                         let target = if &*stack.item == "minecraft:enchanted_book" {
                             &mut d.stored_enchantments
                         } else {
@@ -1162,8 +1237,10 @@ impl Game<'_> {
                     }
                     "minecraft:set_potion" => {
                         if let Some(p) = m["id"].as_str() {
-                            stack.extra.get_or_insert_with(Default::default).potion =
-                                Some(p.into());
+                            std::sync::Arc::make_mut(
+                                stack.extra.get_or_insert_with(Default::default),
+                            )
+                            .potion = Some(p.into());
                         }
                     }
                     "minecraft:set_lore" => {
@@ -1195,9 +1272,11 @@ impl Game<'_> {
                         // SetComponentsFunction.run validates before ItemCommands limits the count.
                         let components = modifier.field("components");
                         let patch = components.snbt.map_or_else(
-                            || std::borrow::Cow::Owned(
-                                horizon_client::scoreboard::json_to_tag(components.json)
-                            ),
+                            || {
+                                std::borrow::Cow::Owned(horizon_client::scoreboard::json_to_tag(
+                                    components.json,
+                                ))
+                            },
                             std::borrow::Cow::Borrowed,
                         );
                         if let Tag::Compound(patch) = patch.as_ref() {
@@ -1324,7 +1403,10 @@ impl Game<'_> {
             return Ok(0);
         };
         let (json, snbt) = self.item_modifier_arg(ctx, "modifier")?;
-        let modifier = ItemModifier { json: &json, snbt: snbt.as_ref() };
+        let modifier = ItemModifier {
+            json: &json,
+            snbt: snbt.as_ref(),
+        };
         let source = self.command_source.unwrap_or_else(|| self.player_source());
         let view = source.entity.map(|t| self.entity_view_asked(t, &json));
         let seed = std::time::SystemTime::now()
@@ -1394,7 +1476,7 @@ impl Game<'_> {
                     s.count = s.count.min(max);
                     s
                 });
-                if self.slot_set_by_command(slot, new) {
+                if self.slot_set_minted_by_command(slot, new, Some(&current)) {
                     changed += 1;
                 }
             }
@@ -1489,7 +1571,10 @@ impl Game<'_> {
             // ItemCommands.applyModifier on each source stack.
             if ctx.get("modifier").is_some() {
                 let (json, snbt) = self.item_modifier_arg(ctx, "modifier")?;
-                let modifier = ItemModifier { json: &json, snbt: snbt.as_ref() };
+                let modifier = ItemModifier {
+                    json: &json,
+                    snbt: snbt.as_ref(),
+                };
                 let source = self.command_source.unwrap_or_else(|| self.player_source());
                 let view = source.entity.map(|t| self.entity_view_asked(t, &json));
                 let mut rng = horizon_core::random::LegacyRandom::new(0);
@@ -1558,7 +1643,7 @@ impl Game<'_> {
                 // ItemStack.isEmpty: air (or a count of 0) is an empty slot.
                 // SlotAccess.set counts every slot it sets, the same item too.
                 let item = item.filter(|s| &*s.item != "minecraft:air" && s.count > 0);
-                if self.slot_set_by_command(slot, item) {
+                if self.slot_set_minted_by_command(slot, item, None) {
                     changed += 1;
                 }
             }

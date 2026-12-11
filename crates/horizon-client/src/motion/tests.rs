@@ -435,6 +435,28 @@ fn a_lava_cauldron_burns_the_player_inside_it() {
     assert!(player.health.health() < 20.0, "the lava must hurt");
     assert!(player.fire_ticks > 0, "the lava must ignite");
     assert_eq!(player.ticks_frozen, 0);
+    // Entity.lavaHurt: the landed hit plays GENERIC_BURN once, at
+    // 2.0 + nextFloat() * 0.4.
+    let burns = |p: &PlayerMotion| -> Vec<f32> {
+        p.events
+            .iter()
+            .filter_map(|e| match e {
+                MotionEvent::LavaBurn { pitch } => Some(*pitch),
+                _ => None,
+            })
+            .collect()
+    };
+    let landed = burns(&player);
+    assert_eq!(landed.len(), 1, "one burn sound for the landed hit");
+    assert!((2.0..2.4).contains(&landed[0]), "pitch {}", landed[0]);
+    // The next hit falls inside the hurt cooldown and is refused: no sound.
+    tick(&mut player);
+    assert_eq!(burns(&player).len(), 1);
+    // A player the lava can't hurt hears nothing either.
+    let mut immune = PlayerMotion::new(resources, Vec3::new(20.5, 4.25, 20.5)).unwrap();
+    immune.invulnerable = true;
+    tick(&mut immune);
+    assert!(burns(&immune).is_empty());
     // Beside it, nothing.
     let mut away = PlayerMotion::new(resources, Vec3::new(22.5, 4.0, 20.5)).unwrap();
     tick(&mut away);
@@ -679,6 +701,102 @@ fn a_server_player_sinking_in_powder_snow_takes_no_fall_damage() {
         "no fall distance is counted and no fall damage is dealt"
     );
     assert_eq!(sink(&mut scene, 24.5).0.health.health(), 12.0, "bare stone");
+}
+
+/// A server's player ends its two block passes (the early one, then the damage one,
+/// over the same moves) exactly as with a new sweep for each when the damage pass takes the cells the early pass
+/// kept: through a web, powder snow, a cactus, a berry bush, a campfire, magma and plain air, with a fall between
+/// them. The shared pass is really taken (`block_contact::REPLAYED`) and the long way takes none.
+#[test]
+#[ignore = "daily"]
+fn the_damage_pass_taking_the_early_passes_cells_ends_as_two_sweeps_do() {
+    use super::SHARE_OFF;
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (assets, render, binding, resources) = (&v.assets, &v.render, &v.collision, &v.motion);
+    let mut scene = World::test_scene(assets, render, 1).unwrap();
+    let state = |name: &str| assets.registry.default_state(name).unwrap();
+    let stone = state("minecraft:stone");
+    for (x, name) in [
+        (20, "minecraft:cobweb"),
+        (22, "minecraft:powder_snow"),
+        (24, "minecraft:cactus"),
+        (26, "minecraft:sweet_berry_bush"),
+        (28, "minecraft:campfire"),
+        (30, "minecraft:magma_block"),
+    ] {
+        scene.set(x, 2, 20, stone).unwrap();
+        scene.set(x, 3, 20, state(name)).unwrap();
+        scene.set(x, 4, 20, state(name)).unwrap();
+    }
+    scene.set(32, 2, 20, stone).unwrap();
+    let run = |scene: &mut World, x: f64, off: bool| {
+        SHARE_OFF.set(off);
+        let result = {
+            scene.random.set_seed(7);
+            let at = Vec3::new(x, 4.0, 20.5);
+            let mut player = PlayerMotion::new(resources, at).unwrap();
+            player.fall_distance = 10.0;
+            let from = at.add_vector(Vec3::new(0.0, 1.5, 0.0));
+            let delta = at.subtract(from);
+            player
+                .history
+                .add(horizon_world::entity_move::MovementRecord {
+                    from,
+                    to: at,
+                    original: Some(delta),
+                });
+            let mut w = MotionWorld {
+                tag_items: None,
+                block_registries: None,
+                loop_context: crate::test_resources::server_loop_context(),
+                damage_hooks: &crate::health::DamageHooks::NONE,
+                entities: &[],
+                player: &mut player,
+                scene,
+                assets,
+                collision_binding: binding,
+                resources,
+                health: &resources.health,
+            };
+            // The order of the server's tick: the early pass, the landing, the damage pass.
+            w.server_stuck_in_blocks(from).unwrap();
+            let pos = BlockPos::new(x.floor() as i32, 3, 20);
+            let below = w.block(pos);
+            w.check_fall_damage(delta.y, true, below, pos).unwrap();
+            w.server_block_damage(from).unwrap();
+            format!(
+                "hp {} velocity {:?} fall {} frozen {} fire {} moves {} events {:?}",
+                player.health.health(),
+                player.velocity,
+                player.fall_distance,
+                player.ticks_frozen,
+                player.fire_ticks,
+                player.history.records().len(),
+                player.events,
+            )
+        };
+        SHARE_OFF.set(false);
+        result
+    };
+    let mut shared_total = 0;
+    for x in [20.5, 22.5, 24.5, 26.5, 28.5, 30.5, 32.5] {
+        crate::block_contact::REPLAYED.set(0);
+        let long = run(&mut scene, x, true);
+        assert_eq!(
+            crate::block_contact::REPLAYED.get(),
+            0,
+            "x {x}: the long way takes no cells"
+        );
+        let short = run(&mut scene, x, false);
+        shared_total += crate::block_contact::REPLAYED.get();
+        assert_eq!(short, long, "x {x}");
+    }
+    assert!(
+        shared_total > 0,
+        "the damage pass took the early pass's cells"
+    );
 }
 
 #[test]
@@ -2626,6 +2744,14 @@ fn resident_bubble_columns_and_nautilus_preserve_their_air_rules() {
     w.tick_environment_damage().unwrap();
     assert_eq!(w.player.air, 0);
     assert_eq!(w.player.health.health(), 18.0);
+    // A data pack's `#can_breathe_under_water` with `minecraft:player`
+    // (canBreatheUnderwater): the air refills under water and nothing hurts.
+    w.player.breathes_under_water = true;
+    w.player.air = -19;
+    w.fluid_base_tick().unwrap();
+    w.tick_environment_damage().unwrap();
+    assert_eq!(w.player.air, -15);
+    assert_eq!(w.player.health.health(), 18.0);
 }
 
 #[test]
@@ -3672,4 +3798,21 @@ fn dry_air_fluid_base_tick_fast_path_matches_full() {
         health: &resources.health,
     };
     assert!(!w_eye.is_dry_air_fast());
+}
+
+#[test]
+fn native_living_jump_forwards_jump_velocity() {
+    crate::native_client_hooks::test_hooks::install();
+    let context = crate::test_resources::server_loop_context();
+    let expected = [0.2, 0.42, -0.15];
+    fire_living_jump(
+        context,
+        7,
+        "minecraft:player",
+        Vec3::new(expected[0], expected[1], expected[2]),
+    );
+    assert_eq!(
+        crate::native_client_hooks::test_hooks::last_jump_velocity(),
+        Some(expected)
+    );
 }

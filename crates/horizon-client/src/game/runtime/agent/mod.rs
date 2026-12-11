@@ -455,6 +455,9 @@ impl Game<'_> {
         if self.player.is_none() {
             return Err("the player has not spawned yet; try wait-ready".into());
         }
+        if self.screen == Screen::Dead {
+            return Err("the player is dead; use: respawn".into());
+        }
         if self.screen != Screen::Playing || self.book.is_some() || self.sign_edit.is_some() {
             return Err(format!(
                 "the {} screen is open; close it first (close, or click-button)",
@@ -496,6 +499,7 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
+            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",

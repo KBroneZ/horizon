@@ -717,6 +717,8 @@ class HostedParityTests(unittest.TestCase):
             (folder / ".local/parity-runner/state.json").write_text(json.dumps({"harnesses": records}))
             env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                    "RUNNER_TEMP": str(folder), "HARNESSES": "food light sculk crafter", "SHARD": "3"}
+            if "TZ" in os.environ:
+                env["TZ"] = os.environ["TZ"]
             subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
             written = json.loads((folder / "parity-hosted-logs/results-3.json").read_text())
             self.assertEqual(written, {"food": {"status": "pass", "retried": True},
@@ -856,7 +858,7 @@ class VerifyGateTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
-        (cls.gate,) = cls.jobs["verify"]["steps"]
+        (cls.gate,) = [step for step in cls.jobs["verify"]["steps"] if step.get("id") == "verify-parts"]
         (cls.answers,) = [step for step in cls.jobs["verify-scope"]["steps"] if step.get("id") == "answers"]
 
     def bash(self, script, env):
@@ -1167,7 +1169,7 @@ class TryRunTests(unittest.TestCase):
 
 
 class NativeClippyTests(unittest.TestCase):
-    """native-clippy lints the platform-specific crates on hosted Windows and macOS. It follows verify-lint's Rust
+    """native-clippy lints the platform-specific crates on hosted Windows and Blacksmith macOS. It follows verify-lint's Rust
     answer, and the required verify aggregate judges it like the other parts that may be left out."""
 
     @classmethod
@@ -1186,8 +1188,11 @@ class NativeClippyTests(unittest.TestCase):
         self.assertNotIn("outputs:", workflow["verify"])
         self.assertIn("needs: verify-lint", native)
         self.assertIn("if: needs.verify-lint.outputs.rust != 'false'", native)
-        self.assertEqual(parsed["runs-on"], "${{ matrix.os }}")
-        self.assertEqual(set(parsed["strategy"]["matrix"]["os"]), {"windows-latest", "macos-latest"})
+        self.assertEqual(parsed["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(parsed["strategy"]["matrix"]["include"], [
+            {"os": "windows-latest", "runner": "windows-latest"},
+            {"os": "macos-15", "runner": "blacksmith-6vcpu-macos-15"},
+        ])
         self.assertIn("contents: read", native)
         self.assertIn("persist-credentials: false", native)
         self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")

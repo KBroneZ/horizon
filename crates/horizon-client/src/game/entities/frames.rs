@@ -406,7 +406,7 @@ impl Game<'_> {
         self.persist.raw.insert(frame.id, raw);
         self.item_frames.push(frame);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         self.award_stat("used", &stack.item, 1);
         true
@@ -481,7 +481,16 @@ impl Game<'_> {
             {
                 return true;
             }
-            self.item_frames[i].set_item(Some(held));
+            // A hand that keeps the stack keeps its ID.
+            let one = if self.creative {
+                ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    ..held
+                }
+            } else {
+                Self::one_of(&held)
+            };
+            self.item_frames[i].set_item(Some(one));
             action = "put";
             self.audio
                 .play(&sound(&self.item_frames[i], "add_item"), Some(at), 1.0, 1.0);
@@ -500,7 +509,7 @@ impl Game<'_> {
         let ctx = self.who_context(Some(horizon_client::mobs::Who::Player), None);
         self.post_game_event("minecraft:block_change", at, ctx);
         if action == "put" && !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone()) {
             let frame = self.item_frames.iter().find(|f| f.id == entity_id);
@@ -527,6 +536,10 @@ impl Game<'_> {
         };
         if !self.before_block(d) || self.mob_hit().is_some_and(|m| m.1 < d) {
             return false;
+        }
+        // Quarantine keeps a held stack in the frame.
+        if (self.item_frames[i].item.as_ref()).is_some_and(|stack| self.quarantine_holds(stack)) {
+            return true;
         }
         // BlockAttachedEntity.skipAttackInteraction: `mayInteract` refuses the
         // hit before the frame is asked, fixed or not.
@@ -643,7 +656,8 @@ impl Game<'_> {
                 &name,
                 entity_id,
                 if with_frame { "break" } else { "remove_item" },
-                if with_frame { "" } else { &old_item },
+                // The item that was in the frame, dropped with it or taken out.
+                &old_item,
                 rotation.rem_euclid(8) as u8,
             );
         }
@@ -816,9 +830,8 @@ impl Game<'_> {
                 i += 1;
                 continue;
             }
-            self.item_frames[i].check_interval += 1;
-            if self.item_frames[i].check_interval >= 100 {
-                self.item_frames[i].check_interval = 0;
+            self.item_frames[i].check_interval = self.item_frames[i].check_interval.wrapping_add(1);
+            if self.item_frames[i].check_interval.is_multiple_of(100) {
                 let mut f = self.item_frames[i].clone();
                 if !self.frame_survives(&f) && !self.hanging_break_cancelled(f.kind(), f.pos, false)
                 {
@@ -925,6 +938,33 @@ impl Game<'_> {
             };
             let frame_packed =
                 (u32::from(frame_light >> 4) * 16) | ((u32::from(frame_light & 15) * 16) << 8);
+            if let Some(resolved) = super::native_entity_renderers::item_frame_renderer(f.glow) {
+                let c = center(f);
+                let partial = self.frame_partial_ticks().0;
+                let pitch = -90.0 * f.step()[1] as f32;
+                let entity: mod_api::EntityRenderState =
+                    mod_api::__private::built::EntityRenderState {
+                        id: f.id,
+                        partial,
+                        age: f.check_interval as f32 + partial,
+                        yaw: visual_rotation_y_degrees(f),
+                        pitch,
+                        living: None,
+                    }
+                    .into();
+                if self.mod_entity_renderer_geometry(
+                    &resolved,
+                    &entity,
+                    glam::DVec3::from(c) - camera,
+                    f.pos,
+                    frame_packed,
+                    out,
+                ) {
+                    self.finish_lit_entity(culling, f, out, entity_start);
+                    self.lit_entity(entity_start..out.len());
+                    continue;
+                }
+            }
             if !f.invisible {
                 let (variant, model) = match (f.glow, map.is_some()) {
                     (false, false) => (0, &self.frame_model),
@@ -1540,7 +1580,11 @@ mod game_event_tests {
         let me = game.own_entity_id() as u32;
         assert_eq!(me, 1, "the blast's owner is this player");
         // (creative, the blast's owner is the player, the frame breaks)
-        for (creative, owned, breaks) in [(true, true, true), (false, true, false), (true, false, false)] {
+        for (creative, owned, breaks) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
             game.creative = creative;
             game.dropped.clear();
             game.item_frames.clear();
@@ -1548,7 +1592,8 @@ mod game_event_tests {
             f.fixed = true;
             game.item_frames.extend(vec![f]);
             game.combat = Default::default();
-            game.combat.blast_owner = owned.then(|| (me, horizon_client::text::Text::literal("Steve")));
+            game.combat.blast_owner =
+                owned.then(|| (me, horizon_client::text::Text::literal("Steve")));
             game.combat.blast_owner_player = owned;
             game.explosion_breaks_frames(
                 [0.5, 64.5, 1.0],
@@ -1560,7 +1605,10 @@ mod game_event_tests {
             if !breaks {
                 assert!(game.item_frames[0].item.is_some(), "{case}: the item stays");
             }
-            assert!(game.dropped.is_empty(), "{case}: a fixed frame drops nothing");
+            assert!(
+                game.dropped.is_empty(),
+                "{case}: a fixed frame drops nothing"
+            );
         }
     }
 }
