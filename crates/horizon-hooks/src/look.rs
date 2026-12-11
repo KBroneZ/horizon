@@ -109,14 +109,67 @@ pub struct Chat {
 static LOOKS: Mutex<Vec<Look>> = Mutex::new(Vec::new());
 
 /// Changes the look of the player whose turn it is: `change` sets the fields its crate owns and
-/// leaves the others' be.
+/// leaves the others' be. `change` runs without the lock held (on a copy), so it may read the
+/// look ([`engine::get`]) or nest another `update`; only the fields it changed are written
+/// back, so a change made meanwhile to other fields survives.
 pub fn update(change: impl FnOnce(&mut Look)) {
-    let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
     let seat = crate::seat();
+    let before = {
+        let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if looks.len() <= seat {
+            looks.resize(seat + 1, Look::default());
+        }
+        looks[seat]
+    };
+    let mut next = before;
+    change(&mut next);
+    let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
     if looks.len() <= seat {
         looks.resize(seat + 1, Look::default());
     }
-    change(&mut looks[seat]);
+    let cur = &mut looks[seat];
+    if next.legacy_pose != before.legacy_pose {
+        cur.legacy_pose = next.legacy_pose;
+    }
+    if next.hide_attack_indicator != before.hide_attack_indicator {
+        cur.hide_attack_indicator = next.hide_attack_indicator;
+    }
+    if next.mute_attack_sounds != before.mute_attack_sounds {
+        cur.mute_attack_sounds = next.mute_attack_sounds;
+    }
+    if next.hide_attack_particles != before.hide_attack_particles {
+        cur.hide_attack_particles = next.hide_attack_particles;
+    }
+    if next.frame != before.frame {
+        cur.frame = next.frame;
+    }
+    if next.shield_size != before.shield_size {
+        cur.shield_size = next.shield_size;
+    }
+    if next.totem_scale != before.totem_scale {
+        cur.totem_scale = next.totem_scale;
+    }
+    if next.fire_lower != before.fire_lower {
+        cur.fire_lower = next.fire_lower;
+    }
+    if next.clear_lava != before.clear_lava {
+        cur.clear_lava = next.clear_lava;
+    }
+    if next.clear_water != before.clear_water {
+        cur.clear_water = next.clear_water;
+    }
+    if next.chat != before.chat {
+        cur.chat = next.chat;
+    }
+    if next.hide_effect_icons != before.hide_effect_icons {
+        cur.hide_effect_icons = next.hide_effect_icons;
+    }
+    if next.time_of_day != before.time_of_day {
+        cur.time_of_day = next.time_of_day;
+    }
+    if next.weather != before.weather {
+        cur.weather = next.weather;
+    }
 }
 
 /// The engine's side. Only the engine calls it.
@@ -127,6 +180,15 @@ pub mod engine {
     pub fn get() -> Look {
         let looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
         looks.get(crate::seat()).copied().unwrap_or_default()
+    }
+
+    /// Seat `seat` goes back to vanilla's look, as if nothing had set one: the engine calls it
+    /// when that player leaves, so the next player on the seat starts vanilla's.
+    pub fn reset(seat: usize) {
+        let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(look) = looks.get_mut(seat) {
+            *look = Look::default();
+        }
     }
 }
 
@@ -146,6 +208,35 @@ mod tests {
         assert!(look.legacy_pose && look.clear_water);
         crate::engine::set_seat(4);
         assert_eq!(engine::get(), Look::default());
+        crate::engine::set_seat(0);
+    }
+
+    #[test]
+    fn a_change_may_read_and_nest_without_deadlocking() {
+        // Seat 6: no other test plays it. Holding the lock across `change` would deadlock
+        // both the read and the nested update below.
+        crate::engine::set_seat(6);
+        update(|look| look.legacy_pose = true);
+        update(|look| {
+            assert!(engine::get().legacy_pose, "reads the look as it was");
+            update(|inner| inner.clear_lava = true);
+            look.clear_water = true;
+        });
+        let look = engine::get();
+        assert!(look.legacy_pose && look.clear_lava && look.clear_water);
+        crate::engine::set_seat(0);
+    }
+
+    #[test]
+    fn a_reset_seat_goes_back_to_vanilla() {
+        // Seat 7: no other test plays it.
+        crate::engine::set_seat(7);
+        update(|look| look.legacy_pose = true);
+        assert!(engine::get().legacy_pose);
+        engine::reset(7);
+        assert_eq!(engine::get(), Look::default());
+        // A seat that never had a look resets without a panic.
+        engine::reset(99);
         crate::engine::set_seat(0);
     }
 

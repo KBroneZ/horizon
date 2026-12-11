@@ -5,6 +5,15 @@ use super::Game;
 use horizon_client::{chat::ChatQol, particles::ParticleType};
 use horizon_hooks::look::{Chat, Frame, Look, engine};
 
+/// Whether `look` leaves out a particle of kind `ty`: with the attack particles hidden, the
+/// sweep and the damage hearts, which 1.9 added to a hit (1.8.9's show crits only).
+fn hides_particle(ty: ParticleType, look: &Look) -> bool {
+    matches!(
+        ty,
+        ParticleType::SweepAttack | ParticleType::DamageIndicator
+    ) && look.hide_attack_particles
+}
+
 impl Game<'_> {
     /// The look this `Game` draws with. The looks are kept per seat in a static that every thread
     /// shares, and a thread other than the window's is always seat 0: the server thread's `Game`
@@ -36,11 +45,7 @@ impl Game<'_> {
     /// A particle a server sent that this player doesn't see: with the attack particles hidden,
     /// the sweep and the damage hearts, which 1.9 added to a hit (1.8.9's show crits only).
     pub(super) fn particle_hidden(&self, ty: ParticleType) -> bool {
-        let attack = matches!(
-            ty,
-            ParticleType::SweepAttack | ParticleType::DamageIndicator
-        );
-        attack && self.look().hide_attack_particles
+        hides_particle(ty, &self.look())
     }
     /// The block outline, hurt overlay and glint colours the renderer draws with.
     pub(super) fn look_frame(&self) -> Frame {
@@ -90,5 +95,26 @@ impl Game<'_> {
     /// The rain and thunder levels the look shows; `None` for the world's.
     pub(super) fn look_weather(&self) -> Option<(f32, f32)> {
         self.look().weather
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sweeps_and_damage_hearts_hide() {
+        use ParticleType as T;
+        let mut look = Look::default();
+        assert!(
+            !hides_particle(T::SweepAttack, &look),
+            "vanilla's look hides nothing"
+        );
+        look.hide_attack_particles = true;
+        assert!(hides_particle(T::SweepAttack, &look));
+        assert!(hides_particle(T::DamageIndicator, &look));
+        // 1.8.9's hits show crits, so those stay.
+        assert!(!hides_particle(T::Crit, &look));
+        assert!(!hides_particle(T::EnchantedHit, &look));
     }
 }

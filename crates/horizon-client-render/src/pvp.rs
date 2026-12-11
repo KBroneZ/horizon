@@ -1804,4 +1804,32 @@ mod tests {
         assert_eq!(look.weather, Some((1.0, 1.0)));
         assert_eq!((look.totem_scale, look.fire_lower), (0.5, 0.4));
     }
+
+    #[test]
+    fn shield_chat_fluids_and_frame_colours_reach_the_look() {
+        let mut pvp = Pvp::default();
+        pvp.tweaks.shield_size = 60;
+        pvp.tweaks.clear_lava = true;
+        pvp.tweaks.clear_water = true;
+        pvp.tweaks.glint = Some(Colour::Red);
+        pvp.chat.timestamps = true;
+        pvp.chat.compact = true;
+        pvp.chat.copy = true;
+        pvp.chat.search = true;
+        pvp.hud.effects = true;
+        pvp.outline.custom = true;
+        pvp.hit.custom = true;
+        let look = pvp.look();
+        assert_eq!(look.shield_size, 60);
+        assert!(look.clear_lava && look.clear_water);
+        assert_eq!(look.frame.glint.to_le_bytes(), [255, 0, 0, 255]);
+        // Vanilla's colours at 40% and 30%, turned on with their first settings.
+        assert_eq!(look.frame.outline, Some((0x6600_0000, 1.0)));
+        let [r, g, b, a] = crate::overlay::HURT_TEXEL;
+        assert_eq!(look.frame.hurt_texel, u32::from_le_bytes([r, g, b, a]));
+        assert!(
+            look.chat.timestamps && look.chat.compact && look.chat.copy && look.chat.search
+        );
+        assert!(look.hide_effect_icons);
+    }
 }
