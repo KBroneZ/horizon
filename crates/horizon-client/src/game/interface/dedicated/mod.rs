@@ -3187,7 +3187,7 @@ impl Game<'_> {
         self.save_game()?;
         self.log_saved_levels();
         self.native_lifecycle_world_closed();
-        self.friends_lan_closed();
+        self.lan_closed_hooks();
         self.lan_disconnect(false);
         Err(format!("the server thread panicked: {message}").into())
     }

@@ -250,7 +250,7 @@ impl Game<'_> {
         result = result.and(saved);
         // The players were saved before the world, and no player's file is written after it:
         // the sharing ends and the guests are sent away without another save.
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.friends_lan_closed())) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.lan_closed_hooks())) {
             let message = shutdown_panic(payload.as_ref());
             if result.is_ok() {
                 result = Err(message.into());
