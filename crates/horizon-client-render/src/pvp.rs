@@ -1827,9 +1827,7 @@ mod tests {
         assert_eq!(look.frame.outline, Some((0x6600_0000, 1.0)));
         let [r, g, b, a] = crate::overlay::HURT_TEXEL;
         assert_eq!(look.frame.hurt_texel, u32::from_le_bytes([r, g, b, a]));
-        assert!(
-            look.chat.timestamps && look.chat.compact && look.chat.copy && look.chat.search
-        );
+        assert!(look.chat.timestamps && look.chat.compact && look.chat.copy && look.chat.search);
         assert!(look.hide_effect_icons);
     }
 }
