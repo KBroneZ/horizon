@@ -409,6 +409,7 @@ impl Game<'_> {
                 brewing: &self.stations().brewing,
                 banners: &self.stations().banners,
                 station_recipes: &self.stations().recipes,
+                stonecutting: None,
                 enchantments: &self.stations().enchantments,
                 names: &self.pack.names,
                 trade: None,
@@ -1616,9 +1617,12 @@ impl Game<'_> {
             return None;
         }
         let now = Instant::now();
+        let container = self.remote_menu_id();
         let seen = (
-            self.remote_menu_id(),
-            self.remote.as_ref().map_or(0, |r| r.state_id),
+            container,
+            self.remote
+                .as_ref()
+                .map_or(0, |r| r.state_id_for(container)),
             (self.inventory.iter().take(36))
                 .chain(&self.craft_grid)
                 .cloned()

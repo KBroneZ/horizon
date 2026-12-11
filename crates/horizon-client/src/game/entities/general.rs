@@ -588,10 +588,14 @@ pub struct GeneralStore {
     /// The rows' rider adjacency, reused across the level's entity passes
     /// (`tick.rs` refreshes it).
     pub riders: RiderIndex,
-    /// How many times a live row's mount was rewritten (`entity_stop_riding`
-    /// is the only path): each change retires the rider adjacency, which the
+    /// How many times a live row's mount was rewritten (`entity_stop_riding`,
+    /// or its vehicle's removal sweep): each change retires the rider adjacency, which the
     /// rows' own write stamp does not see.
     pub mount_writes: u64,
+    /// The level's tick walk is running: it reads rows by place, so a
+    /// removal sweep from inside one of its callbacks leaves discarded rows
+    /// queued (and not live) until a sweep after the walk.
+    pub walking: bool,
 }
 
 /// Root-to-rider adjacency of the general rows, as a first-child and
@@ -1459,7 +1463,10 @@ mod tests {
         let mut root = record([1, 2, 3, 4], "mymod:robot");
         root.position = [40_000_000.0, -30_000_000.0, 3.0000512e7];
         let decoded = record_from_compound(&root.to_tag()).unwrap();
-        assert_eq!(decoded.position, [30_000_512.0, -20_000_000.0, 30_000_512.0]);
+        assert_eq!(
+            decoded.position,
+            [30_000_512.0, -20_000_000.0, 30_000_512.0]
+        );
     }
 
     /// The writer names the fields the format fixes: the common fields under

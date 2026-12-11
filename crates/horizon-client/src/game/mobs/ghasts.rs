@@ -4,7 +4,7 @@
 use super::Game;
 use super::level_sounds::LevelSound;
 use horizon_client::actions::Action;
-use horizon_client::mobs::{Mob, MobEvent, Species, happy_ghast};
+use horizon_client::mobs::{Mob, Species, happy_ghast};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_world::registry::BlockStateId;
 use mod_api::SoundSource;
@@ -65,6 +65,22 @@ impl Game<'_> {
             .chain(self.boats.iter().map(super::boats::Boat::bounds))
             .collect()
     }
+    /// Server `EntityGetter.getEntityCollisions` for a guest's move
+    /// (`ServerGamePacketListenerImpl.handlePlayerPositionChange`), written into the hub
+    /// before it drains the guests' packets. On the server `HappyGhast.canBeCollidedWith`
+    /// is the still timeout for a player too, so a guest collides with what an item does
+    /// ([`Self::item_entity_collisions`]). A passenger's move replays no collision, so no
+    /// vehicle is left out (`isPassengerOfSameVehicle`).
+    pub(in crate::game) fn guest_entity_collisions(&self, into: &mut Vec<Aabb>) {
+        into.clear();
+        into.extend(
+            self.mobs
+                .iter()
+                .filter(|m| stops_movers(m))
+                .map(|m| m.bounds())
+                .chain(self.boats.iter().map(super::boats::Boat::bounds)),
+        );
+    }
     /// [`Self::item_entity_collisions`] for an armor stand, which mobs can ride
     /// (`/ride`): each mob's box comes with the vehicle at the bottom of what it rides,
     /// so the stand leaves its own riders out (`isPassengerOfSameVehicle`, through the
@@ -99,14 +115,18 @@ impl Game<'_> {
         let harnessed = m.extra.body_id().is_some();
         // Equippable.equipOnInteract: a harness goes on a bare adult.
         if item.ends_with("_harness") && item.starts_with("minecraft:") && !harnessed {
-            let held = self.inventory[self.selected].clone().map(|mut stack| {
+            let held = self.held().cloned().map(|mut stack| {
                 stack.count = 1;
                 stack
             });
             self.mobs[index].extra.set_body_stack(held);
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                &mut self.mobs[index],
+                horizon_items::equipment::BODY,
+            );
             self.audio
                 .play("minecraft:entity.happy_ghast.equip", Some(at), 1.0, 1.0);
-            self.consume_held();
+            self.consume_held_for_transfer();
             let id = self.mobs[index].id;
             let pos = self.mobs[index].position;
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
@@ -147,7 +167,7 @@ impl Game<'_> {
             self.mount.reset_jump();
             if was_empty {
                 let down = happy_ghast::goggles(true, &self.mobs[index]);
-                let _ = self.handle_mob_events(vec![down]);
+                let _ = self.handle_mob_events(down.into_iter().collect());
             }
             self.start_riding(id);
             return true;
@@ -166,12 +186,12 @@ impl Game<'_> {
             return;
         };
         let top = super::mounts::on_top(m);
-        let up: MobEvent = happy_ghast::goggles(false, m);
+        let up = happy_ghast::goggles(false, m);
         if let Some(p) = self.player.as_mut() {
             p.position = top;
             p.velocity = Vec3::ZERO;
         }
-        let _ = self.handle_mob_events(vec![up]);
+        let _ = self.handle_mob_events(up.into_iter().collect());
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.
     pub(super) fn spawn_ghastling(&mut self, pos: [i32; 3], state: BlockStateId) {
@@ -236,7 +256,10 @@ mod ghastling_hatch_tests {
                 !hatched.persistent,
                 "DriedGhastBlock.spawnGhastling must not mark hatched ghastlings persistent"
             );
-            assert!(hatched.is_baby(), "hatched ghastling should start as a baby");
+            assert!(
+                hatched.is_baby(),
+                "hatched ghastling should start as a baby"
+            );
         });
     }
 }

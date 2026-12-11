@@ -7,6 +7,13 @@ impl PartRegistrar {
     /// After every mod has registered, as either may come from a later mod's
     /// registration.
     pub(crate) fn refuse_unknown_generators_and_biome_sources(&mut self) {
+        for (level, generator, mod_id) in &self.level_generators {
+            if !self.chunk_generators.iter().any(|g| *g.id == **generator) {
+                self.refused.push(format!(
+                    "{mod_id} replaced the generator of {level} with the unknown generator {generator:?}"
+                ));
+            }
+        }
         for dimension in &self.dimensions {
             let generator = &dimension.settings.generator;
             if generator != mod_vocab::__private::NOISE_GENERATOR
@@ -114,6 +121,39 @@ impl DimensionsRegistrar for PartRegistrar {
             generator,
         });
     }
+    fn add_level_generator(&mut self, level: &str, generator: &str) {
+        let id = match self.owned_declaration_id(generator) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        let refusal = if !VANILLA_DIMENSIONS.contains(&level) {
+            Some(format!(
+                "{} replaced the generator of {level:?}, which is not a vanilla level (a mod's own \
+                 level names its generator in its dimension)",
+                self.mod_id
+            ))
+        } else {
+            // No mod wins by loading first: a second claim refuses the mods, naming both.
+            self.level_generators
+                .iter()
+                .find(|(l, _, _)| **l == *level)
+                .map(|(_, _, owner)| {
+                    format!(
+                        "{} replaced the generator of {level}, which {owner} already replaced",
+                        self.mod_id
+                    )
+                })
+        };
+        if let Some(refusal) = refusal {
+            self.refused.push(refusal);
+            return;
+        }
+        self.level_generators
+            .push((level.into(), id.into(), self.mod_id));
+    }
     fn add_biome_source(&mut self, name: &str, source: Arc<dyn crate::BiomeSource>) {
         let id = match self.owned_declaration_id(name) {
             Ok(id) => id,
@@ -197,3 +237,53 @@ const VANILLA_DIMENSIONS: [&str; 3] = [
     "minecraft:the_nether",
     "minecraft:the_end",
 ];
+
+/// Worldgen feature types: the vocab's [`FeaturesRegistrar`], authored beside density functions.
+impl FeaturesRegistrar for PartRegistrar {
+    fn add_feature_type(
+        &mut self,
+        name: &str,
+        mut config: Vec<crate::DatapackField>,
+        ty: Arc<dyn crate::FeatureType>,
+    ) {
+        let id = match self.owned_declaration_id(name) {
+            Ok(id) => id,
+            Err(reason) => {
+                self.refused.push(reason);
+                return;
+            }
+        };
+        let schema = mod_vocab::canonicalize_datapack_defaults(&mut config).and_then(|()| {
+            mod_vocab::__private::parts_installation::validate_datapack_schema(&config)
+        });
+        let refusal = if !valid_level_id(&id) {
+            Some(format!(
+                "{} registered feature type {id:?}, whose name must be lowercase letters, digits \
+                 and _ . - with / between segments, none empty, `.` or `..`",
+                self.mod_id
+            ))
+        } else if self.feature_types.iter().any(|t| *t.id == *id) {
+            Some(format!(
+                "{} registered feature type {id} twice",
+                self.mod_id
+            ))
+        } else if let Err(error) = schema {
+            Some(format!(
+                "{} registered feature type {id} with an invalid config schema: {error:?}",
+                self.mod_id
+            ))
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            self.refused.push(refusal);
+            return;
+        }
+        self.feature_types.push(FeatureTypeInfo {
+            id: id.into(),
+            mod_id: self.mod_id,
+            config: config.into(),
+            feature_type: ty,
+        });
+    }
+}

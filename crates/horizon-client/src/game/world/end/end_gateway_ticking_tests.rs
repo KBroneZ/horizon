@@ -18,11 +18,13 @@ fn item(id: u32, at: Vec3) -> ItemEntity {
         random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
         rotation: [0.0, 0.0],
         join: Default::default(),
+        section_order: 0,
         no_gravity: true,
         id,
         thrower: None,
         target: None,
         stack: ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: Arc::from("minecraft:white_carpet"),
             count: 1,
             damage: 0,

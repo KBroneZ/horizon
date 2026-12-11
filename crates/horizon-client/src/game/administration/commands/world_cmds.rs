@@ -14,6 +14,10 @@ use horizon_protocol::packets::play::{self, Clientbound as C};
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::damage_source::Catalog as DamageCatalog;
 
+#[cfg(test)]
+#[path = "playsound_command_tests.rs"]
+mod playsound_command_tests;
+
 /// Queue bookkeeping for synchronous command damage, preserving prior requests
 /// and unrelated events. The existing game policy handles each extracted request.
 fn take_new_reinforcements(events: &mut Vec<MobEvent>, queued: usize) -> Vec<(u32, Who)> {
@@ -258,8 +262,9 @@ impl Game<'_> {
         from: Option<[f64; 3]>,
     ) -> bool {
         match target {
-            // The causing mob is the one the hit is credited to and thorns
-            // answer; the source position gives the knockback its direction.
+            // The causing mob is the one the hit is credited to; the source
+            // position gives the knockback its direction. `DamageCommand` is
+            // `hurtServer` only, so the victim's Thorns don't answer it.
             Target::Player | Target::Guest(_) => {
                 // `DamageSource(type, by, cause)`: the death message names the
                 // causing entity, else the direct one. A mob is noted by
@@ -350,12 +355,12 @@ impl Game<'_> {
                     let attack = self.current_attack();
                     let hurt = self
                         .as_guest(conn, |g| {
-                            let hurt = g.with_attack(attack, |g| {
-                                g.command_damage_mob(id, amount, damage)
-                            });
+                            let hurt =
+                                g.with_attack(attack, |g| g.command_damage_mob(id, amount, damage));
                             // `DamageSource.getDirectEntity` as the command built it, for
                             // the death message's advancement and loot views.
-                            if hurt && let Some(direct) = &direct_type
+                            if hurt
+                                && let Some(direct) = &direct_type
                                 && let Some(m) = g.mobs.iter_mut().find(|m| m.id == id)
                             {
                                 m.last_direct = Some(direct.clone());
@@ -369,7 +374,8 @@ impl Game<'_> {
                     hurt
                 } else {
                     let hurt = self.command_damage_mob(id, amount, damage);
-                    if hurt && let Some(direct) = &direct_type
+                    if hurt
+                        && let Some(direct) = &direct_type
                         && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
                     {
                         m.last_direct = Some(direct.clone());
@@ -492,13 +498,20 @@ impl Game<'_> {
         let by_shulker_bullet = self.command_damage_by_shulker_bullet;
         let mut reinforcements = Vec::new();
         let mut health_changed = false;
+        let mut dealt = (0, 0);
         let hurt = self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
             let queued = m.outbox.len();
             let old_health = m.health;
+            m.dealt_resisted = 0;
+            m.dealt_absorbed = 0;
             let hurt = m.damage(
                 crate::game::entity::damage_level_of!(self, attack),
                 amount,
                 damage,
+            );
+            dealt = (
+                std::mem::take(&mut m.dealt_resisted),
+                std::mem::take(&mut m.dealt_absorbed),
             );
             health_changed = hurt && m.health != old_health;
             if hurt && by_shulker_bullet {
@@ -509,6 +522,11 @@ impl Game<'_> {
             }
             hurt
         });
+        // `getDamageAfterMagicAbsorb` and `actuallyHurt` credit the causing `ServerPlayer`
+        // (`by <player>`), the player in place here, with what Resistance and absorption took.
+        if damage.attacker == Some(Who::Player) {
+            self.award_dealt_stats(dealt.0, dealt.1);
+        }
         if hurt {
             self.resolve_player_responsible(id, damage);
             if damage.attacker == Some(Who::Player) {
@@ -580,7 +598,15 @@ impl Game<'_> {
                     host.hub.send_to(conn, &packet);
                 }
             }
-            None => self.audio.play_on(source, sound, Some(at), volume, pitch),
+            None => {
+                // PlaySoundCommand sends one packet per target and never a
+                // level sound: this client's own player plays it from the
+                // same seed, and it is not captured for the guests.
+                let capture = self.audio.capture.take();
+                self.audio
+                    .play_seeded(sound, Some(at), volume, pitch, seed, Some(source));
+                self.audio.capture = capture;
+            }
         }
     }
     /// `StopSoundCommand`: each target's connection gets the packet; the
@@ -1576,6 +1602,11 @@ impl Game<'_> {
             }
             up = self.passenger_vehicle_target(v);
         }
+        // `target.level() != vehicle.level()`: a selector without a place (`@e[limit=1]`)
+        // reaches every loaded level, so the vehicle can be in another one.
+        if self.target_entity_level(target) != self.target_entity_level(vehicle) {
+            return Err(err("commands.ride.mount.failure.wrong_dimension", &[]));
+        }
         let generic = || {
             err(
                 "commands.ride.mount.failure.generic",
@@ -1623,7 +1654,8 @@ impl Game<'_> {
     pub(in crate::game) fn passenger_vehicle_target(&self, target: Target) -> Option<Target> {
         match super::super::native_entities::target_id(target) {
             Some(id) => self.passenger_vehicle(id).and_then(|parent| {
-                self.level_entity(parent as i32).or_else(|| self.ride_vehicle(target))
+                self.level_entity(parent as i32)
+                    .or_else(|| self.ride_vehicle(target))
             }),
             None => self.ride_vehicle(target),
         }
@@ -1783,9 +1815,8 @@ impl Game<'_> {
                 y,
             ));
         }
-        let (width, yaw) = (f64::from(mob.width()), mob.yaw);
         if let Some(b) = self.boat_object(v) {
-            return Some(self.boat_dismount_target(b, width, yaw));
+            return Some(self.boat_mob_dismount(b, mob));
         }
         self.horse_dismount_point(v, rider)
             .or_else(|| self.cart_dismount_point(v, rider))
@@ -1823,10 +1854,12 @@ impl Game<'_> {
         if targets.is_empty() {
             return Err(err("argument.entity.notfound.entity", &[]));
         }
-        // SpreadPlayersCommand: one position per entity, or per team (every
-        // non-player and team-less player sharing one) with respectTeams.
+        // SpreadPlayersCommand.getNumberOfTeams and setPlayerPositions: one
+        // position per entity, or per team with respectTeams. Every `Player`
+        // (the one in place and a server's other players alike) is keyed by
+        // `getTeam()`; a non-player and a team-less player share one.
         let team_of = |g: &mut Self, t: Target| -> Option<String> {
-            if t != Target::Player {
+            if !matches!(t, Target::Player | Target::Guest(_)) {
                 return None;
             }
             g.holder_name(t)
@@ -2214,8 +2247,8 @@ mod allay_owner_damage_tests {
 #[cfg(test)]
 mod tests {
     use super::{look_at, take_new_reinforcements};
-    use horizon_gameplay::commands::sound::playsound_placement;
     use horizon_client::mobs::{MobEvent, Who};
+    use horizon_gameplay::commands::sound::playsound_placement;
 
     #[test]
     fn command_reinforcements_leave_prior_requests_and_other_events_queued() {
