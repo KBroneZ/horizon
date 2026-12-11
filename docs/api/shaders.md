@@ -311,6 +311,14 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
 
 ## Changelog
 
+- 2026-12-07: API 0.2 (fix, experimental): `frame.dimension` is where the camera is, as documented: 2 in a
+  dimension a data pack or a mod adds, and 1 in the End with Horizon's sky off. Before, it followed which sky and
+  lighting Horizon drew: 1 under an End sky, -1 under the Nether's lighting and 0 otherwise, so a mod's
+  dimension read as whichever it drew and the End with Horizon's sky off as the Overworld (#21385).
+- 2026-12-07: API 0.2 (fix, experimental): a resource pack's LabPBR maps past the device's layers per array (2048)
+  now reach `block_normal_map`, `block_specular_map`, `hit_normal_map` and `[displacement]`. The engine stacks the
+  arrays into one texture per map for Horizon packs the first time one needs them. Before, every layer past the
+  first array read the defaults, which hit packs with connected-texture variants (#21385).
 - 2026-11-24: API 0.2 (addition, experimental): `[frame] jitter` (off by default), `true` or an option's id: under
   the pack's own `[[post]]` chain the world moves by TAA's sub-pixel offset every frame, read in `frame.jitter` and
   `frame.previous_jitter`, so a temporal pass has sub-pixel detail to gather (#20296). A pack without the key is
@@ -327,6 +335,12 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
   treat entities like solid terrain. Translucent entities store their frontmost point; quads Horizon draws itself
   (beacon beams, End portals) and mods' prepared models store none. A pack without the key is drawn and checked as
   before, its prelude has no new name, and the surface target stays 1x1 unless its material calls `set_surface`.
+- 2026-11-22: API 0.2 (change, preview; first build: Nightly `TBD`; an older 0.2 build refuses a pack past 12
+  post passes, 64 options or 20 000 expressions): a pack may chain 40 post passes (was 12), declare 128 options (was
+  64), and a stage may hold 24 000 naga expressions (was 20 000), room for a traced GI chain (ReSTIR, a temporal
+  denoise, light probes, each with its kept copy) and the options of a full ray-traced pack. Every pack that passed
+  still passes, unchanged; `budget.gpu_ms` and the post target memory are as they were. The device still bounds the
+  `output`s a pass reads (its sampled textures a stage): the game refuses a chain it cannot bind (Limits).
 
 - 2026-11-22: API 0.2 (addition, preview): `[sky] sun_path_rotation`, degrees from -90 to 90 (0 when absent): the
   tilt of the sun's and moon's path, as `shaders/` packs' `sunPathRotation`. It turns `sun_direction`,

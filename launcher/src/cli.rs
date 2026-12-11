@@ -706,7 +706,7 @@ enum Cmd {
     /// Download and install a release (a tag such as v2026.10.13, or "latest")
     Install { tag: String },
     /// Install a local unsigned developer build from a trusted checkout
-    #[command(about = tr("Install a local unsigned developer build from a trusted checkout"), after_help = tr("Example: horizon-launcher developer-install CHECKOUT --program CHECKOUT/target/debug/horizon-client --trust-unsigned\nThis executes the checkout's build code and an unsigned game with your rights. Trust both before continuing."), long_about = tr("Install a local unsigned developer build. This runs the checkout's build code through cargo run -p xtask -- package. Commit tracked changes and rebuild first. Build horizon-ctl, horizon-prepare and horizon-server beside the game, generate horizon-wasm-std.wasm beside it with cargo run --locked -p cargo-horizon-mod -- wasm-std PATH, and compile exporters into the checkout's exporters folder. Native builds use the saved local source commit, including unpublished commits. Select this base explicitly; automatic updates never replace it."))]
+    #[command(about = tr("Install a local unsigned developer build from a trusted checkout"), after_help = tr("Example: horizon-launcher developer-install CHECKOUT --program CHECKOUT/target/debug/horizon-client --trust-unsigned\nThis executes the checkout's build code and an unsigned game with your rights. Trust both before continuing."), long_about = tr("Install a local unsigned developer build. This runs the checkout's build code through cargo run -p xtask -- package. Commit tracked changes and build the game program with cargo build -p horizon-game first. Build horizon-ctl, horizon-prepare and horizon-server beside the game, generate horizon-wasm-std.wasm beside it with cargo run --locked -p cargo-horizon-mod -- wasm-std PATH, and compile exporters into the checkout's exporters folder. Native builds use the saved local source commit, including unpublished commits. Select this base explicitly; automatic updates never replace it."))]
     DeveloperInstall(developer_builds::DeveloperInstall),
     /// Remove an installed version
     Remove { tag: String },
@@ -930,6 +930,9 @@ enum Cmd {
         #[arg(long)]
         check: bool,
     },
+    /// Drop Horizon's saved releases and registry lists (and a damaged roles file), then fetch
+    /// them again. This lowers the rollback floor to what the hosts serve now
+    DistReset,
     /// Linux: put Horizon in the applications menu (an entry and the icon, under
     /// $XDG_DATA_HOME), or take it out with --remove
     DesktopEntry {
@@ -1336,6 +1339,8 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
         } => {
             native_permission(trust_native_code)?;
             native_mods::mixins_from_source(mixins_from_source);
+            // One refreshed snapshot of the lists for the whole command, as the app's builds.
+            let _lists = native_mods::Operation::start();
             if catalog {
                 let discovered =
                     native_mods::pinned_catalog_with_modules(&folder.expect("required by clap"))?;
@@ -1803,6 +1808,16 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             }
         }
         Cmd::Update { check } => update(check, as_json)?,
+        Cmd::DistReset => {
+            eprintln!(
+                "Dropping Horizon's saved update lists: the launcher accepts the lists its hosts \
+                serve now, even ones older than those it had."
+            );
+            horizon_launcher::dist::reset()?;
+            horizon_launcher::dist::refresh()?;
+            horizon_launcher::dist::snapshot()?.releases()?;
+            println!("Horizon's update lists were fetched again.");
+        }
         Cmd::BugReport { text, log } => {
             if let Some(note) = old_launcher_note() {
                 eprintln!("{note}");

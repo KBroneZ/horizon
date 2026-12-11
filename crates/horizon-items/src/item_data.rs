@@ -512,7 +512,7 @@ impl StackData {
                 // A damage set before stays where it was: reading would take it.
                 let damage = self.other("minecraft:damage").cloned();
                 let (_, read) = decode_components(Some(&Tag::Compound(saved)));
-                *self = read.map_or_else(Default::default, |data| *data);
+                *self = read.map_or_else(Default::default, Arc::unwrap_or_clone);
                 self.set_other("minecraft:damage", damage);
             }
             _ => self.set_other(id, tag),
@@ -631,12 +631,17 @@ impl StackData {
 /// stack's `container` is emptied and the stacks it held come back in slot
 /// order — `ItemUtils.onContainerDestroyed` drops each where the entity lay.
 pub fn destroyed_container(stack: &mut ItemStack) -> Vec<ItemStack> {
-    let Some(data) = stack.extra.as_deref_mut() else {
-        return Vec::new();
-    };
-    if data.container.is_empty() {
+    // Read first: a write copies the components a clone still shares.
+    if stack
+        .extra
+        .as_deref()
+        .is_none_or(|data| data.container.is_empty())
+    {
         return Vec::new();
     }
+    let Some(data) = stack.extra.as_mut().map(Arc::make_mut) else {
+        return Vec::new();
+    };
     // `set(CONTAINER, ItemContainerContents.EMPTY)`: no slot left filled.
     let mut held = std::mem::take(&mut data.container);
     stack.tidy();
@@ -690,7 +695,13 @@ impl ItemStack {
             count,
             damage: 0,
             extra: None,
+            stack_id: horizon_core::provenance::StackId::NONE,
         }
+    }
+    /// `ItemStack.isEmpty`: the air stack, or a stack whose count has reached
+    /// zero (a save or a mod can leave one).
+    pub fn is_empty(&self) -> bool {
+        self.count == 0 || &*self.item == "minecraft:air"
     }
     /// The stack `ItemStack.CODEC` reads from `tag` (`id`, `count`,
     /// `components`), as `item_nbt::item_from_nbt` does; None for air or an
@@ -700,6 +711,19 @@ impl ItemStack {
     }
     pub fn data(&self) -> Option<&StackData> {
         self.extra.as_deref()
+    }
+    /// `ItemStack.get(DataComponents.TOOLTIP_STYLE)`: the `Identifier` naming
+    /// the tooltip background and frame sprites (`tooltip/<path>_background`
+    /// and `_frame`); None when absent or removed.
+    pub fn tooltip_style(&self) -> Option<String> {
+        let data = self.data()?;
+        if data.other("!minecraft:tooltip_style").is_some() {
+            return None;
+        }
+        match data.other("minecraft:tooltip_style")? {
+            Tag::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
     }
     /// Whether the stack carries component `id`: its own data sets it, or its item has it by
     /// default and the stack's changes don't remove it (a `!id` entry). Reads the live
@@ -807,7 +831,7 @@ impl ItemStack {
         .then(|| patch.clone())
     }
     pub fn data_mut(&mut self) -> &mut StackData {
-        self.extra.get_or_insert_with(Box::default)
+        Arc::make_mut(self.extra.get_or_insert_with(Arc::default))
     }
     /// Drops an all-default component box so equal stacks compare equal.
     pub fn tidy(&mut self) {
@@ -919,6 +943,54 @@ impl ItemStack {
     pub fn custom_name(&self) -> Option<String> {
         self.data()?.custom_name_plain()
     }
+    /// Whether this stack or one of its contents has an identity.
+    pub fn has_provenance(&self) -> bool {
+        let mut tracked = false;
+        self.visit_provenance(&mut |id| tracked |= id.is_tracked());
+        tracked
+    }
+
+    /// Visit this item and its container and bundle contents in provenance order.
+    pub fn visit_provenance(&self, visit: &mut impl FnMut(horizon_core::provenance::StackId)) {
+        if self.count == 0 {
+            return;
+        }
+        visit(self.stack_id);
+        if let Some(data) = self.data() {
+            for (_, child) in &data.container {
+                child.visit_provenance(visit);
+            }
+            for child in &data.bundle_contents {
+                child.visit_provenance(visit);
+            }
+        }
+    }
+
+    /// Edit the identity of each nonempty stack in the same order.
+    pub fn edit_provenance(
+        &mut self,
+        edit: &mut impl FnMut(&mut horizon_core::provenance::StackId),
+    ) {
+        if self.count == 0 {
+            return;
+        }
+        edit(&mut self.stack_id);
+        // Only a stack that holds stacks has ids inside its components: no copy of shared
+        // components for the rest.
+        let nested = self
+            .extra
+            .as_deref()
+            .is_some_and(|d| !d.container.is_empty() || !d.bundle_contents.is_empty());
+        if nested && let Some(data) = self.extra.as_mut().map(Arc::make_mut) {
+            for (_, child) in &mut data.container {
+                child.edit_provenance(edit);
+            }
+            for child in &mut data.bundle_contents {
+                child.edit_provenance(edit);
+            }
+        }
+    }
+
     /// Non-empty slots of a `minecraft:container` component.
     pub fn container(&self) -> &[(u8, ItemStack)] {
         self.data().map_or(&[], |d| &d.container)
@@ -1016,6 +1088,13 @@ impl ItemStack {
     /// `ItemStack.matches`: the same item, count and components.
     pub fn matches(&self, other: &Self) -> bool {
         self.count == other.count && self.same_item_same_components(other)
+    }
+    /// `matches` apart from the wear: the same item, count and components but for the damage.
+    /// What a worn stack's attribute modifiers read (the item, its `attribute_modifiers`, its
+    /// enchantments) never depends on the durability, so equipment whose stacks match this
+    /// way needs no new modifiers.
+    pub fn matches_ignoring_damage(&self, other: &Self) -> bool {
+        self.count == other.count && self.item == other.item && self.same_extra(other)
     }
     /// Check that a reloaded stack retains this stack's persistent data.
     pub fn matches_saved(&self, saved: &Self) -> bool {
@@ -1349,14 +1428,15 @@ fn explosion_from(e: &Tag) -> crate::firework::FireworkExplosion {
     }
 }
 /// An `ItemStackTemplate`: `{id, count?, components?}`.
-fn template_tag(stack: &ItemStack) -> Tag {
+fn template_tag(stack: &ItemStack, disk: bool) -> Tag {
     let mut entries = vec![("id", Tag::String((&*stack.item).into()))];
     if stack.count != 1 {
         entries.push(("count", Tag::Int(stack.count as i32)));
     }
-    if let Some(components) = encode_components(stack) {
+    if let Some(components) = encode_saved_components(stack, disk) {
         entries.push(("components", components));
     }
+    crate::item_nbt::encode_stack_id(&mut entries, stack.stack_id, disk);
     Tag::compound(entries)
 }
 /// The pot prototype's decorations: a brick on every side.
@@ -1369,6 +1449,10 @@ pub fn all_bricks(sides: &[Option<ItemStack>; 4]) -> bool {
 /// Decodes an `ItemStackTemplate` (an id string, or `{id, count, components}`), as
 /// brewing outputs and `show_item` hover events carry it; `None` when it doesn't decode.
 pub fn template_from(tag: &Tag) -> Option<ItemStack> {
+    decode_template(tag, false)
+}
+
+fn decode_template(tag: &Tag, disk: bool) -> Option<ItemStack> {
     use horizon_world::datafix::dynamic::namespaced;
 
     match tag {
@@ -1381,12 +1465,13 @@ pub fn template_from(tag: &Tag) -> Option<ItemStack> {
             if !(1..=99).contains(&count) {
                 return None;
             }
-            let (damage, extra) = decode_components_for_item(&id, tag.get("components"));
+            let (damage, extra) = decode_stack_components(&id, tag.get("components"), disk);
             Some(ItemStack {
                 item: Arc::from(id.as_str()),
                 count: count as u32,
                 damage,
                 extra,
+                stack_id: crate::item_nbt::decode_stack_id(tag, disk),
             })
         }
     }
@@ -1506,17 +1591,22 @@ fn canonical_other_component(id: &str, tag: &Tag) -> Tag {
 /// The saved `DataComponentPatch.CODEC` compound, or None when default.
 /// A filled map's empty decorations equal its prototype (`Items.mapProperties`).
 pub fn encode_components(stack: &ItemStack) -> Option<Tag> {
-    encode_stack_components(stack, true)
+    encode_saved_components(stack, false)
+}
+
+/// Only a saved item record propagates its disk scope to nested item records.
+pub(crate) fn encode_saved_components(stack: &ItemStack, disk: bool) -> Option<Tag> {
+    encode_stack_components(stack, true, disk)
 }
 
 /// Encode the extra patch for a snapshot whose typed scalar already carries damage.
 /// This uses the same component codec and canonicalization as persistent stacks.
 pub fn encode_extra_components(stack: &ItemStack) -> Option<Tag> {
-    encode_stack_components(stack, false)
+    encode_stack_components(stack, false, false)
 }
 
-fn encode_stack_components(stack: &ItemStack, include_damage: bool) -> Option<Tag> {
-    let mut components = components_tag_inner(stack.damage, stack.data(), include_damage)?;
+fn encode_stack_components(stack: &ItemStack, include_damage: bool, disk: bool) -> Option<Tag> {
+    let mut components = components_tag_inner(stack.damage, stack.data(), include_damage, disk)?;
     if let Some(Tag::List(effects)) = components
         .get_mut("minecraft:potion_contents")
         .and_then(|potion| potion.get_mut("custom_effects"))
@@ -1613,7 +1703,7 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
         }
     };
     canonical_id(&mut stack.item);
-    let Some(data) = stack.extra.as_deref_mut() else {
+    let Some(data) = stack.extra.as_mut().map(Arc::make_mut) else {
         return;
     };
     data.wire = Wire::default();
@@ -1681,7 +1771,7 @@ fn normalize_saved_stack(stack: &mut ItemStack) {
 /// Saved patch with the loaded item's prototype available.
 /// Context-free callers and the live `components_tag` view stay unchanged.
 pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Items) -> Option<Tag> {
-    let mut components = encode_components(stack)?;
+    let mut components = encode_saved_components(stack, horizon_core::provenance::in_disk_codec())?;
     let Some(prototype) = items.get(&stack.item) else {
         return Some(components);
     };
@@ -1694,8 +1784,13 @@ pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Ite
             if *size > 0 && *size as u32 == prototype.max_stack);
     // A durable prototype carries DAMAGE 0 (`Item.Properties.durability`), so the
     // explicit zero `components_tag` keeps for a stack-declared MAX_DAMAGE equals it.
-    let same_damage =
-        prototype.max_damage > 0 && matches!(components.get("minecraft:damage"), Some(Tag::Int(0)));
+    // A pack's MAX_DAMAGE-only or pre-damaged prototype has no such value.
+    let same_damage = prototype.damage == 0
+        && prototype
+            .components
+            .iter()
+            .any(|id| id == "minecraft:damage")
+        && matches!(components.get("minecraft:damage"), Some(Tag::Int(0)));
     if let Tag::Compound(entries) = &mut components {
         if same_stack_size {
             entries.remove(&JavaString::from("minecraft:max_stack_size"));
@@ -1711,14 +1806,16 @@ pub fn encode_components_with_items(stack: &ItemStack, items: &crate::items::Ite
 }
 /// `encode_components` from the damage value and extra components.
 pub fn components_tag(damage: u32, data: Option<&StackData>) -> Option<Tag> {
-    components_tag_inner(damage, data, true)
+    components_tag_inner(damage, data, true, false)
 }
 
 fn components_tag_inner(
     damage: u32,
     data: Option<&StackData>,
     include_damage: bool,
+    disk: bool,
 ) -> Option<Tag> {
+    let template = |stack: &ItemStack| template_tag(stack, disk);
     let mut entries: Vec<(&str, Tag)> = Vec::new();
     // Explicit damage patches survive even at zero; a custom max damage can
     // also make its saved zero meaningful.
@@ -1818,7 +1915,7 @@ fn components_tag_inner(
             let mut sherds = Vec::new();
             for (name, side) in ["back", "left", "right", "front"].iter().zip(sides.iter()) {
                 if let Some(stack) = side {
-                    sherds.push((*name, template_tag(stack)));
+                    sherds.push((*name, template(stack)));
                 }
             }
             entries.push(("minecraft:pot_decorations", Tag::compound(sherds)));
@@ -1826,7 +1923,7 @@ fn components_tag_inner(
         if !d.bundle_contents.is_empty() {
             entries.push((
                 "minecraft:bundle_contents",
-                Tag::List(d.bundle_contents.iter().map(template_tag).collect()),
+                Tag::List(d.bundle_contents.iter().map(template).collect()),
             ));
         }
         if !d.stew_effects.is_empty() {
@@ -1852,7 +1949,7 @@ fn components_tag_inner(
         if !d.charged.is_empty() {
             entries.push((
                 "minecraft:charged_projectiles",
-                Tag::List(d.charged.iter().map(template_tag).collect()),
+                Tag::List(d.charged.iter().map(template).collect()),
             ));
         }
         if d.ominous_banner {
@@ -1891,7 +1988,7 @@ fn components_tag_inner(
                 .map(|(slot, stack)| {
                     Tag::compound([
                         ("slot", Tag::Int(i32::from(*slot))),
-                        ("item", template_tag(stack)),
+                        ("item", template(stack)),
                     ])
                 })
                 .collect();
@@ -1993,18 +2090,20 @@ impl<'a> Seen<'a> {
     }
 }
 /// Damage and extra components from a stack's `components` compound.
-pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData>>) {
-    decode_component_patch(components, None)
+pub fn decode_components(components: Option<&Tag>) -> (u32, Option<Arc<StackData>>) {
+    decode_component_patch(components, None, false)
 }
 
 fn decode_component_patch(
     components: Option<&Tag>,
     item: Option<&str>,
-) -> (u32, Option<Box<StackData>>) {
+    disk: bool,
+) -> (u32, Option<Arc<StackData>>) {
     let Some(c) = components else {
         return (0, None);
     };
     let seen = Seen::read(c);
+    let template = |tag: &Tag| decode_template(tag, disk);
     // NbtOps.getNumberValue supplies a boxed number; Codec.INT truncates its value.
     let damage = horizon_world::datafix::dynamic::as_int(seen.damage, 0).max(0) as u32;
     let potion = match seen.potion_contents {
@@ -2087,12 +2186,12 @@ fn decode_component_patch(
         pot_decorations: seen
             .pot_decorations
             .map(|p| {
-                let side = |name: &str| p.get(name).and_then(template_from);
+                let side = |name: &str| p.get(name).and_then(template);
                 Box::new([side("back"), side("left"), side("right"), side("front")])
             })
             .filter(|sides| !all_bricks(sides)),
         bundle_contents: match seen.bundle_contents {
-            Some(Tag::List(list)) => list.iter().filter_map(template_from).collect(),
+            Some(Tag::List(list)) => list.iter().filter_map(template).collect(),
             _ => Vec::new(),
         },
         stew_effects: match seen.suspicious_stew {
@@ -2115,7 +2214,7 @@ fn decode_component_patch(
         charged: match seen.charged_projectiles {
             Some(Tag::List(list)) => list
                 .iter()
-                .filter_map(crate::item_nbt::item_from_nbt)
+                .filter_map(|tag| crate::item_nbt::decode_item(tag, |_| None, disk))
                 .collect(),
             _ => Vec::new(),
         },
@@ -2125,7 +2224,7 @@ fn decode_component_patch(
                 .filter_map(|e| {
                     Some((
                         e.get("slot").and_then(int)?.clamp(0, 255) as u8,
-                        template_from(e.get("item")?)?,
+                        template(e.get("item")?)?,
                     ))
                 })
                 .collect(),
@@ -2189,7 +2288,7 @@ fn decode_component_patch(
         }
         data.other.sort_by(|a, b| a.0.cmp(&b.0));
     }
-    (damage, (!data.is_empty()).then(|| Box::new(data)))
+    (damage, (!data.is_empty()).then(|| Arc::new(data)))
 }
 
 /// `decode_components` with the item id known, so a component value equal to
@@ -2198,9 +2297,17 @@ fn decode_component_patch(
 pub fn decode_components_for_item(
     item: &str,
     components: Option<&Tag>,
-) -> (u32, Option<Box<StackData>>) {
-    let (damage, mut extra) = decode_component_patch(components, Some(item));
-    if let Some(data) = extra.as_deref_mut() {
+) -> (u32, Option<Arc<StackData>>) {
+    decode_stack_components(item, components, false)
+}
+
+pub(crate) fn decode_stack_components(
+    item: &str,
+    components: Option<&Tag>,
+    disk: bool,
+) -> (u32, Option<Arc<StackData>>) {
+    let (damage, mut extra) = decode_component_patch(components, Some(item), disk);
+    if let Some(data) = extra.as_mut().map(Arc::make_mut) {
         elide_prototype_fireworks(item, data);
         if data.is_empty() {
             extra = None;
@@ -2328,6 +2435,7 @@ pub fn apply_components_and_validate(
         count: stack.count,
         damage,
         extra,
+        stack_id: stack.stack_id,
     };
     if let Some(old) = stack.data() {
         if let Some(post_processing) = old.map_post_processing
@@ -2710,6 +2818,7 @@ mod tests {
             let patch = horizon_core::nbt::parse_snbt(snbt).unwrap().0;
             let (damage, extra) = decode_components_for_item(item, Some(&patch));
             let mut stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: item.into(),
                 count: 1,
                 damage,
@@ -3693,9 +3802,9 @@ mod tests {
                 let (damage, extra) = decode_components(Some(&components));
                 let data = extra.unwrap();
                 let levels = if component == "minecraft:enchantments" {
-                    data.enchantments
+                    data.enchantments.clone()
                 } else {
-                    data.stored_enchantments
+                    data.stored_enchantments.clone()
                 };
                 assert_eq!(damage, 12);
                 assert_eq!(levels, vec![(Arc::from("minecraft:sharpness"), 3)]);
@@ -3729,7 +3838,11 @@ mod tests {
         // a style or a sibling keeps the compound.
         let decode = |name: Tag| {
             let components = Tag::compound([("minecraft:custom_name", name)]);
-            decode_components(Some(&components)).1.unwrap().custom_name
+            decode_components(Some(&components))
+                .1
+                .unwrap()
+                .custom_name
+                .clone()
         };
         let plain = Tag::compound([("text", Tag::String("Cool".into()))]);
         assert_eq!(decode(plain), Some(Tag::String("Cool".into())));
@@ -3930,6 +4043,36 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_style_round_trips() {
+        let components = Tag::compound([(
+            "minecraft:tooltip_style",
+            Tag::String("sunfall:rare".into()),
+        )]);
+        let (_, extra) = decode_components(Some(&components));
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.extra = extra;
+        assert_eq!(stack.tooltip_style().as_deref(), Some("sunfall:rare"));
+        let encoded = encode_components(&stack).expect("the style is saved");
+        assert_eq!(
+            encoded.get("minecraft:tooltip_style"),
+            Some(&Tag::String("sunfall:rare".into()))
+        );
+
+        // A removal marker wins over a style the prototype may have.
+        let removed = Tag::compound([
+            (
+                "minecraft:tooltip_style",
+                Tag::String("sunfall:rare".into()),
+            ),
+            ("!minecraft:tooltip_style", Tag::String("".into())),
+        ]);
+        let (_, extra) = decode_components(Some(&removed));
+        let mut stack = ItemStack::new("minecraft:stone", 1);
+        stack.extra = extra;
+        assert_eq!(stack.tooltip_style(), None);
+    }
+
+    #[test]
     fn banner_pattern_patch_elides_only_the_prototype_value() {
         let key = "minecraft:banner_patterns";
         let empty = Tag::List(Vec::new());
@@ -4012,7 +4155,7 @@ mod tests {
         .unwrap();
         let (damage, data) = decode_components(Some(&tag));
         assert_eq!(damage, 3);
-        let (flight, explosions) = data.unwrap().fireworks.unwrap();
+        let (flight, explosions) = data.unwrap().fireworks.clone().unwrap();
         assert_eq!(flight, 2);
         assert_eq!(
             explosions[0].shape,
@@ -4064,7 +4207,7 @@ mod tests {
     /// The modelled component IDs, as `decode_components` read them before the
     /// single pass: one `BTreeMap` lookup per ID, whether or not the item
     /// carries it.
-    fn baseline_decode_components(components: Option<&Tag>) -> (u32, Option<Box<StackData>>) {
+    fn baseline_decode_components(components: Option<&Tag>) -> (u32, Option<Arc<StackData>>) {
         let Some(c) = components else {
             return (0, None);
         };
@@ -4239,7 +4382,7 @@ mod tests {
             }
             data.other.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        (damage, (!data.is_empty()).then(|| Box::new(data)))
+        (damage, (!data.is_empty()).then(|| Arc::new(data)))
     }
     /// Components as saved: none, one kept ID, every modelled ID, and IDs the
     /// model keeps in `other`, one of them with a non-ASCII unit.
@@ -4701,5 +4844,13 @@ mod written_book_tests {
         assert_eq!(template(Some(0)), None);
         assert_eq!(template(Some(100)), None);
         assert_eq!(template(Some(-1)), None);
+    }
+
+    /// `ItemStack.isEmpty`: the air stack or a count of zero.
+    #[test]
+    fn an_item_stack_is_empty_after_air_or_a_zero_count() {
+        assert!(ItemStack::new("minecraft:air", 1).is_empty());
+        assert!(ItemStack::new("minecraft:stone", 0).is_empty());
+        assert!(!ItemStack::new("minecraft:stone", 1).is_empty());
     }
 }

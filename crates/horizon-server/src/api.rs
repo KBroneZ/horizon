@@ -10,10 +10,7 @@ use crate::{
     http::{self, Request, Response},
     panel, settings, update,
 };
-use horizon_server_launch::{
-    Install,
-    config::{self, Config},
-};
+use horizon_server_launch::{Install, config::Config};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -74,9 +71,9 @@ pub const ROUTES: [Route; 32] = [
     Route {
         method: "GET",
         path: "/api/v1/events",
-        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default)",
+        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default; `chat_filtered` is still accepted but no longer sent: chat filtering is the chat_guard server mod's)",
         answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{\"next\": N, \"events\": [...]}`",
-        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat, messages the chat filter refused (`chat_filtered`, without their text) and deaths (the last 2000 kept)",
+        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept)",
     },
     Route {
         method: "POST",
@@ -489,7 +486,7 @@ impl Shared {
             .spawn(move || {
                 let fetched = (|| {
                     let current = install.current().unwrap_or_default();
-                    let release = update::release(None)?;
+                    let release = update::release(&install, None)?;
                     if !update::update_available(&release.tag, &current) {
                         return Ok(None);
                     }
@@ -669,17 +666,8 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         "" => random_token(),
         token => token.to_owned(),
     };
-    let public = !config::private(address.ip());
-    if public {
-        crate::supervisor::note(
-            &shared,
-            "WARN",
-            &format!(
-                "The control API listens on {address}, beyond this computer and the tailnet (api.allow_public): \
-                 only its token guards the server"
-            ),
-        );
-    }
+    // `settings.address()` has already refused every bind beyond loopback/tailnet: the API is plain
+    // HTTP, so its token never travels a public interface with no override left.
     let path = shared.dir.join(ENDPOINT);
     write_private(
         &path,
@@ -696,10 +684,9 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         if !authorised {
             return Response::error(401, "missing or wrong token (see .horizon/api.json)");
         }
-        if !public
-            && !request
-                .header("host")
-                .is_some_and(|h| panel::host_allowed(h, address))
+        if !request
+            .header("host")
+            .is_some_and(|h| panel::host_allowed(h, address))
         {
             return Response::error(403, "wrong Host");
         }
@@ -1088,6 +1075,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_server_launch::config;
 
     #[cfg(unix)]
     #[test]
