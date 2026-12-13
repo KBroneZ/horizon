@@ -7,8 +7,12 @@
 //! padding; this gives the `atlasSize` and spans our probes read in Iris 1.11.7. Other draws get
 //! a grid of array-sized cells ([`PackAtlas::new`]).
 
+#[path = "pack_atlas/atlases.rs"]
+mod atlases;
 #[path = "pack_atlas/stitch.rs"]
 mod stitch;
+
+pub(super) use atlases::{Atlases, Sprites};
 
 pub(super) struct PackAtlas {
     texture: wgpu::Texture,
@@ -563,25 +567,40 @@ uint hz_corner_offset(uint hz_rel, uint hz_side, uint hz_du, uint hz_dw) {\n    
     return hz_rel == 0u ? hz_side : (hz_rel == 1u ? hz_du : hz_dw);\n\
 }\n\
 void hz_record_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
     uint hz_o = (hz_hi.z >> 12u) & 0x3ffffu;\n    \
     uvec3 hz_block = uvec3(hz_o & 15u, (hz_o >> 4u) & 15u, (hz_o >> 8u) & 15u);\n    \
-    uint hz_axis = (hz_o >> 12u) & 3u;\n    \
+    uint hz_axis = (hz_rect ? hz_hi.z >> 20u : hz_o >> 12u) & 3u;\n    \
     uint hz_side = (hz_o >> 14u) & 1u;\n    \
-    uint hz_step = (((hz_o >> 15u) & 3u) + (((hz_o >> 17u) & 1u) == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
+    uint hz_start = (hz_rect ? hz_hi.z >> 22u : hz_o >> 15u) & 3u;\n    \
+    uint hz_dir = (hz_rect ? hz_hi.z >> 24u : hz_o >> 17u) & 1u;\n    \
+    uint hz_step = (hz_start + (hz_dir == 1u ? 4u - hz_k : hz_k)) & 3u;\n    \
     uint hz_du = (hz_step == 1u || hz_step == 2u) ? 1u : 0u;\n    \
     uint hz_dw = hz_step >= 2u ? 1u : 0u;\n    \
+    float hz_scale = 1.0;\n    \
+    if (hz_rect) {\n        \
+        hz_block = uvec3(0u);\n        \
+        hz_side = hz_lo.y & 511u;\n        \
+        hz_du = ((hz_lo.y >> 9u) & 511u) + hz_du * (((hz_lo.y >> 27u) & 15u) + 1u);\n        \
+        hz_dw = ((hz_lo.y >> 18u) & 511u) + hz_dw * (((hz_hi.z >> 16u) & 15u) + 1u);\n        \
+        hz_scale = 0.0625;\n    \
+    }\n    \
     uvec3 hz_pos = hz_block + uvec3(hz_corner_offset((3u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((4u - hz_axis) % 3u, hz_side, hz_du, hz_dw),\n        \
         hz_corner_offset((5u - hz_axis) % 3u, hz_side, hz_du, hz_dw));\n    \
     uint hz_sel = hz_lo.z >> 24u;\n    \
     uint hz_u = (hz_lo.z >> (6u * ((hz_sel >> (2u * hz_k)) & 1u))) & 63u;\n    \
     uint hz_v = (hz_lo.z >> (12u + 6u * ((hz_sel >> (2u * hz_k + 1u)) & 1u))) & 63u;\n    \
-    hz_p = floatBitsToUint(vec3(hz_pos));\n    \
+    hz_p = floatBitsToUint(vec3(hz_pos) * hz_scale);\n    \
     hz_uv = (hz_u << 10u) | (hz_v << 26u);\n\
 }\n\
 uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
-    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y : (hz_k == 2u ? hz_hi.y >> 12u : hz_hi.z));\n    \
-    hz_l &= 0xfffu;\n    \
+    bool hz_rect = (hz_hi.z & 0x40000000u) != 0u;\n    \
+    uint hz_l = hz_k == 0u ? hz_hi.x >> 16u : (hz_k == 1u ? hz_hi.y\n        \
+        : (hz_k == 2u ? hz_hi.y >> (hz_rect ? 16u : 12u) : hz_hi.z));\n    \
+    if (hz_rect) {\n        \
+        return uvec2((hz_hi.x & 0xffffu) | ((hz_l & 0xffffu) << 16u), hz_lo.x);\n    \
+    }\n    \
     uint hz_pl = ((hz_l & 63u) << 2u) | (((hz_l >> 6u) & 63u) << 10u);\n    \
     uint hz_g = (hz_lo.y >> (8u * hz_k)) & 255u;\n    \
     uint hz_t = hz_lo.x;\n    \
@@ -591,21 +610,52 @@ uvec2 hz_record_rest(uvec3 hz_lo, uvec3 hz_hi, uint hz_k) {\n    \
     uint hz_c = (hz_g * ((hz_t >> 16u) & 255u) / 255u) | ((hz_g * ((hz_t >> 8u) & 255u) / 255u) << 8u)\n        \
         | ((hz_g * (hz_t & 255u) / 255u) << 16u) | hz_alpha;\n    \
     return uvec2((hz_hi.x & 0xffffu) | (hz_pl << 16u), hz_c);\n\
+}\n\
+void hz_far_corner(uvec3 hz_lo, uvec3 hz_hi, uint hz_k, out uvec3 hz_p, out uint hz_uv) {\n    \
+    uint hz_axis = hz_hi.z & 3u;\n    \
+    uint hz_rev = (hz_hi.z >> 2u) & 1u;\n    \
+    float hz_plane = float(int(hz_lo.z));\n    \
+    float hz_u0 = float(int(hz_hi.x));\n    \
+    float hz_v0 = float(int(hz_hi.y));\n    \
+    float hz_u1 = hz_u0 + float((hz_hi.z >> 3u) & 0x7ffu);\n    \
+    float hz_v1 = hz_v0 + float((hz_hi.z >> 14u) & 0x7ffu);\n    \
+    uint hz_c = hz_rev == 1u ? (3u - hz_k) : hz_k;\n    \
+    float hz_fv = hz_c <= 1u ? hz_v1 : hz_v0;\n    \
+    bool hz_first = hz_c == 0u || hz_c == 3u;\n    \
+    float hz_fu = hz_axis == 2u ? (hz_first ? hz_u1 : hz_u0) : (hz_first ? hz_u0 : hz_u1);\n    \
+    vec3 hz_pos = vec3(hz_fu, hz_plane, hz_fv);\n    \
+    if (hz_axis == 1u) {\n        \
+        hz_pos = vec3(hz_fu, hz_fv, hz_plane);\n    \
+    } else if (hz_axis == 2u) {\n        \
+        hz_pos = vec3(hz_plane, hz_fv, hz_fu);\n    \
+    }\n    \
+    uvec2 hz_fuv = uvec2(vec2(hz_fu - hz_u0, hz_v1 - hz_fv) * 32.0);\n    \
+    hz_p = floatBitsToUint(hz_pos);\n    \
+    hz_uv = hz_fuv.x | (hz_fuv.y << 16u);\n\
 }\n";
 
 /// GLSL: a flat-drawn vertex's inputs, and its quad's four corners' positions (`hz_cp0`..) and
 /// UV words (`hz_uv0`..), pulled from the arena page as terrain.wgsl's `vs_section_flat` pulls
 /// them (`CORNER_FN`): a record is read once for all four, and only the vertex's own light and
-/// colour are worked out. `hz_slot`: the slot its block is found by (`hz_block_slots`, 256 a
+/// colour are worked out. `hz_slot`: the slot its block is found by (`hz_block_slots`, 64 a
 /// block). The colour as the vertex fetch converts a Unorm8x4 (terrain.wgsl's `unorm8x4`).
 const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
     uint hz_own = hz_qv & 3u;\n    \
     uint hz_av = hz_qv & ~3u;\n    \
     uint hz_slot = hz_qv;\n    \
+    bool hz_far = false;\n    \
     bool hz_rec = false;\n    \
     uvec3 hz_lo = uvec3(0u);\n    \
     uvec3 hz_hi = uvec3(0u);\n    \
-    if (hz_av >= 0x10000000u) {\n        \
+    if (hz_av >= 0x20000000u) {\n        \
+        hz_far = true;\n        \
+        hz_slot = (hz_av - 0x20000000u) >> 2u;\n        \
+        uint hz_rw = hz_slot * 6u;\n        \
+        hz_lo = uvec3(hz_vertices[hz_rw], hz_vertices[hz_rw + 1u], hz_vertices[hz_rw + 2u]);\n        \
+        hz_hi = uvec3(hz_vertices[hz_rw + 3u], hz_vertices[hz_rw + 4u], hz_vertices[hz_rw + 5u]);\n        \
+        hz_rec = (hz_hi.z & 0x80000000u) == 0u;\n        \
+        hz_av = hz_slot + hz_lo.x;\n    \
+    } else if (hz_av >= 0x10000000u) {\n        \
         hz_slot = (hz_av - 0x10000000u) >> 2u;\n        \
         uint hz_rw = hz_slot * 6u;\n        \
         hz_lo = uvec3(hz_vertices[hz_rw], hz_vertices[hz_rw + 1u], hz_vertices[hz_rw + 2u]);\n        \
@@ -616,7 +666,13 @@ const PULL_FLAT: &str = "    uint hz_qv = uint(gl_VertexIndex);\n    \
     uvec3 hz_cp0; uvec3 hz_cp1; uvec3 hz_cp2; uvec3 hz_cp3;\n    \
     uint hz_uv0; uint hz_uv1; uint hz_uv2; uint hz_uv3;\n    \
     uvec2 hz_rest;\n    \
-    if (hz_rec) {\n        \
+    if (hz_rec && hz_far) {\n        \
+        hz_far_corner(hz_lo, hz_hi, 0u, hz_cp0, hz_uv0);\n        \
+        hz_far_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
+        hz_far_corner(hz_lo, hz_hi, 2u, hz_cp2, hz_uv2);\n        \
+        hz_far_corner(hz_lo, hz_hi, 3u, hz_cp3, hz_uv3);\n        \
+        hz_rest = uvec2(hz_lo.y, hz_lo.x);\n    \
+    } else if (hz_rec) {\n        \
         hz_record_corner(hz_lo, hz_hi, 0u, hz_cp0, hz_uv0);\n        \
         hz_record_corner(hz_lo, hz_hi, 1u, hz_cp1, hz_uv1);\n        \
         hz_record_corner(hz_lo, hz_hi, 2u, hz_cp2, hz_uv2);\n        \
@@ -669,18 +725,26 @@ const FACE: &str = "    vec3 hz_p0 = uintBitsToFloat(hz_cp0);\n    \
 /// GLSL: whether a terrain vertex's quad is solid terrain rather than cutout. Solid: the quads
 /// over opaque texels and opaque leaves (`mesher::OPAQUE_LAYER`), as vanilla picks
 /// `ChunkSectionLayer.SOLID` per quad (`FaceBakery.computeMaterialTransparency`,
-/// `SectionCompiler.compile`), and lava's faces (sprite layers `lava`, its still and flowing
-/// sprites), which Iris 1.11.7 drew with `gbuffers_terrain_solid` in our probes, with and
-/// without `separateAo`.
+/// `SectionCompiler.compile`). Default shader-pack lava also carries this flag; an explicit
+/// block-state layer override can replace it without affecting other users of the sprite.
 ///
-/// The test reads only the vertex's sprite layer, which all four vertices of a quad share: a
+/// The layer flag picks regular sections; distant tiles keep the lava sprite default. A
 /// quad lands whole in one part. The colour's alpha can't decide it, as with `separateAo` it
 /// holds each vertex's own ambient occlusion.
-fn solid(lava: &[u16]) -> String {
+fn solid(lava: &[u16], state_layers: bool) -> String {
     let opaque = crate::mesher::OPAQUE_LAYER;
+    // Regular sections encode the default before state overrides. Distant tiles do not carry
+    // state metadata, so they keep the sprite fallback. The instance's UV step tells them
+    // apart, whole or fading: a section's is 1/`UV_STEPS`, a tile's 1/`TILED_UV_STEPS`.
+    // The sign of `hz_origin.w` cannot: a whole section and a whole tile are both positive.
+    let condition = if state_layers {
+        "hz_uv_scale > 0.0009765625"
+    } else {
+        "true"
+    };
     let lava: String = lava
         .iter()
-        .map(|l| format!(" || hz_v_layer == {l}u"))
+        .map(|layer| format!(" || (({condition}) && hz_v_layer == {layer}u)"))
         .collect();
     format!("(hz_v_layer & {opaque}u) != 0u{lava}")
 }
@@ -688,11 +752,14 @@ fn solid(lava: &[u16]) -> String {
 /// The game's `terrain` inputs (`PackAtlas::terrain_inputs`) for a pack: whole; drawing only
 /// solid terrain, then only cutout terrain (`solid`), each leaving the other part's quads outside
 /// the clip volume; and drawing both in one pass, each quad with its part's alpha test.
+/// `state_layers` uses the regular mesher's layer flags and the inputs' `hz_uv_scale` for
+/// distant defaults; custom inputs without that contract keep the legacy sprite fallback.
 pub fn game_terrain(
     terrain: Option<horizon_shaders::GbuffersInputs>,
     lava: &[u16],
+    state_layers: bool,
 ) -> horizon_shaders::GameInputs {
-    let solid = solid(lava);
+    let solid = solid(lava, state_layers);
     let part = |terrain: &horizon_shaders::GbuffersInputs, part: bool| {
         let mut inputs = terrain.clone();
         inputs.after.push_str(&format!(
@@ -744,7 +811,7 @@ impl PackAtlas {
                  layout(set = 3, binding = 2) readonly buffer HzTerrainTables { int hz_tables[]; };\n",
             );
             declarations.push_str(CORNER_FN);
-            "hz_slot_origins[hz_block_slots[hz_slot >> 8u]]"
+            "hz_slot_origins[hz_block_slots[hz_slot >> 6u]]"
         } else {
             declarations.push_str("layout(location = 5) in vec4 hz_v_origin;\n");
             "hz_v_origin"
@@ -810,7 +877,7 @@ impl PackAtlas {
             body.insert_str(0, PULL_FLAT);
             body.push_str(FACE);
             body.push_str(
-                "    uint hz_quad = uint(gl_VertexIndex) / 4u;\n    \
+                "    uint hz_quad = hz_rec ? hz_slot : hz_av;\n    \
                  uvec2 hz_source = uvec2(0u);\n    \
                  if (hz_quad < uint(hz_sources.length())) hz_source = hz_sources[hz_quad];\n    \
                  bool hz_known_source = (hz_source.y & 8192u) != 0u;\n    \
@@ -892,9 +959,135 @@ mod midpoint_test;
 mod tests {
     use super::*;
 
+    #[test]
+    fn partial_terrain_record_decodes_to_the_original_vertices_on_gpu() {
+        use crate::gfx::test_gpu;
+        use crate::mesher::{TerrainVertex, packed};
+
+        let positions = [
+            [4.25, 11.5, 16.0],
+            [3.25, 11.5, 16.0],
+            [3.25, 11.0, 16.0],
+            [4.25, 11.0, 16.0],
+        ];
+        let vertices: [_; 4] = std::array::from_fn(|i| TerrainVertex {
+            pos: positions[i],
+            uv: [[0, 32768], [32768, 32768], [32768, 16384], [0, 16384]][i],
+            color: 0xFA1E_8073,
+            light: [0x0109, 0x0823, 0x83EF, 0x19C1][i],
+            layer: 0x8134,
+        });
+        let [a, b, c, d, e, f] = packed::pack_quad(&vertices, packed::UNKNOWN_TINT).unwrap();
+        let wgsl = super::super::terrain_shader()
+            + &format!(
+                r#"
+@group(0) @binding(29) var<storage, read_write> decoded: array<u32>;
+@compute @workgroup_size(4)
+fn main(@builtin(local_invocation_index) i: u32) {{
+    let v = packed_corner(vec3({a}u, {b}u, {c}u), vec3({d}u, {e}u, {f}u), i);
+    let j = 6u * i;
+    decoded[j] = v.p.x;
+    decoded[j + 1u] = v.p.y;
+    decoded[j + 2u] = v.p.z;
+    decoded[j + 3u] = v.r.x;
+    decoded[j + 4u] = v.r.y;
+    decoded[j + 5u] = v.r.z;
+}}"#,
+            );
+        let glsl = format!(
+            r#"#version 450
+layout(local_size_x = 4) in;
+layout(set = 0, binding = 29, std430) buffer Decoded {{ uint hz_vertices[]; }};
+{CORNER_FN}
+void main() {{
+    uint i = gl_LocalInvocationIndex;
+    uvec3 lo = uvec3({a}u, {b}u, {c}u), hi = uvec3({d}u, {e}u, {f}u);
+    uvec3 pos;
+    uint uv;
+    hz_record_corner(lo, hi, i, pos, uv);
+    uvec2 rest = hz_record_rest(lo, hi, i);
+    uint j = 6u * i;
+    hz_vertices[j] = pos.x;
+    hz_vertices[j + 1u] = pos.y;
+    hz_vertices[j + 2u] = pos.z;
+    hz_vertices[j + 3u] = uv;
+    hz_vertices[j + 4u] = rest.x;
+    hz_vertices[j + 5u] = rest.y;
+}}"#,
+        );
+        let glsl = naga::front::glsl::Frontend::default()
+            .parse(
+                &naga::front::glsl::Options::from(naga::ShaderStage::Compute),
+                &glsl,
+            )
+            .expect("GLSL decoder parses");
+        let _gpu = test_gpu::lock();
+        let Some(adapter) = test_gpu::adapter() else {
+            return;
+        };
+        let (device, queue) = test_gpu::device(&adapter);
+        let size = std::mem::size_of_val(&vertices) as u64;
+        let buffer = |usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let output = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        for source in [
+            wgpu::ShaderSource::Wgsl(wgsl.into()),
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(glsl)),
+        ] {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source,
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: output.as_entire_binding(),
+                }],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&output, 0, &read, 0, size);
+            queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.map_async(wgpu::MapMode::Read, .., move |result| {
+                tx.send(result).unwrap()
+            });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            assert_eq!(
+                &*read.get_mapped_range(..).unwrap(),
+                bytemuck::cast_slice::<_, u8>(&vertices)
+            );
+            read.unmap();
+        }
+    }
+
     /// Two arrays of 2x2 sprites, one layer split; each layer a colour of its own.
     #[test]
     fn layers_land_in_their_cells() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let instance = crate::gfx::test_gpu::instance();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
@@ -1020,6 +1213,7 @@ mod tests {
     /// by 8 atlas. Each sprite has its own pixels, and its padding repeats its edge.
     #[test]
     fn stitched_sprites_keep_their_own_size_and_padding() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let instance = crate::gfx::test_gpu::instance();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;
@@ -1217,16 +1411,19 @@ mod tests {
 
     #[test]
     fn stitched_material_maps_share_colour_rectangles() {
+        let _gpu = crate::gfx::test_gpu::lock();
         material_fixture(false);
     }
 
     #[test]
     fn animated_stitched_material_updates_only_its_rectangle() {
+        let _gpu = crate::gfx::test_gpu::lock();
         material_fixture(true);
     }
 
     #[test]
     fn terrain_inputs_respects_separate_ao() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let instance = crate::gfx::test_gpu::instance();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
             return;

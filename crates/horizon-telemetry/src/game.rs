@@ -39,6 +39,17 @@ pub struct Telemetry {
     session: LazyLock<Mutex<Session>>,
 }
 
+/// The names this run plays under (the signed-in account, `--name`), for the crash scrubber.
+static PLAYER_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Remembers the player's name so a crash report hides it wherever the error text holds it.
+pub fn note_player(name: &str) {
+    let mut names = PLAYER_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if !names.iter().any(|n| n == name) {
+        names.push(name.to_owned());
+    }
+}
+
 impl Telemetry {
     fn session(&self) -> std::sync::MutexGuard<'_, Session> {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
@@ -99,6 +110,10 @@ impl Hooks for Telemetry {
     fn benchmarked(&self, run: &hooks::Benchmarked<'_>) {
         keep_benchmark(run);
     }
+
+    fn player_name(&self, name: &str) {
+        note_player(name);
+    }
 }
 
 fn mark_ready(mark: &AtomicU32, since_start: Duration) {
@@ -132,10 +147,17 @@ pub fn system(gpu: Option<&hooks::Gpu>) -> System {
 }
 
 /// What a crash report becomes when it may leave: the error and stack, the thread, and the
-/// details in [`CRASH_DETAILS`], with the world's name and folder and the server's address
-/// scrubbed wherever they appear. No log lines.
+/// details in [`CRASH_DETAILS`], with the world's name and folder, the server's address and the
+/// player's name scrubbed wherever they appear. No log lines.
 pub fn crash_item(report: &hooks::Crash<'_>) -> Item {
     let mut scrubber = Scrubber::new();
+    for name in PLAYER_NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        scrubber = scrubber.term(name.as_str());
+    }
     for (key, value) in report.details {
         match key.as_str() {
             // `Name (saves/folder)`, as game.rs sets it.
@@ -423,6 +445,28 @@ mod tests {
     }
 
     #[test]
+    fn the_players_name_is_scrubbed_from_a_crash() {
+        note_player("Zed_Tester");
+        // The game accepts one- and two-character offline names.
+        note_player("Zq");
+        let mut report = report();
+        report.error = "panicked at src/net.rs:1:1:\nplayer Zed_Tester not found; Zq quit".into();
+        report.stack = "horizon_client::net::join (Zed_Tester, Zq, Zqueue)\n".into();
+        let json = serde_json::to_string(&crash_item(&report.crash(Path::new("home")))).unwrap();
+        assert!(!json.contains("Zed_Tester"), "{json}");
+        assert!(
+            !json.contains("Zq quit") && !json.contains("(Zed_Tester, Zq,"),
+            "{json}"
+        );
+        assert!(
+            json.contains("player <private> not found; <private> quit"),
+            "{json}"
+        );
+        // A word that merely holds the short name stays.
+        assert!(json.contains("Zqueue"), "{json}");
+    }
+
+    #[test]
     fn a_huge_stack_is_cut_to_fit() {
         let mut report = report();
         report.stack =
@@ -433,6 +477,41 @@ mod tests {
             panic!("a crash item");
         };
         assert!(crash.stack.lines().count() > 100);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn benchmark_reports_need_their_own_consent() {
+        let home = home("benchmark");
+        // As the engine sends it (`Report::for_upload`): dated to the day, no label.
+        let report = r#"{"created":"2026-10-15T00:00:00Z"}"#;
+        let run = hooks::Benchmarked {
+            home: &home,
+            version: "v2026.10.15",
+            report,
+        };
+        keep_benchmark(&run);
+        allow(
+            &home,
+            Choices {
+                performance: true,
+                ..Choices::NONE
+            },
+        );
+        keep_benchmark(&run);
+        assert!(outbox::pending(&home).is_empty());
+        allow(
+            &home,
+            Choices {
+                benchmarks: true,
+                ..Choices::NONE
+            },
+        );
+        keep_benchmark(&run);
+        let pending = outbox::pending(&home);
+        assert_eq!(pending.len(), 1);
+        let text = serde_json::to_string(&pending[0].1).unwrap();
+        assert!(text.contains("2026-10-15T00:00:00Z"), "{text}");
     }
 
     #[test]

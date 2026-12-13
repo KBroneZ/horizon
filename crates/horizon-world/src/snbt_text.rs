@@ -1,53 +1,20 @@
 //! `StringTagVisitor` (compact SNBT, `Tag.toString`) and Java's number
 //! formatting, below the text-component layer so that the protocol can hash
 //! a tag's string form.
-use crate::nbt::Tag;
+use horizon_core::nbt::Tag;
 
-/// `Double.toString`.
-pub fn java_double(v: f64) -> String {
-    java_float_text(v, &format!("{v}"), &format!("{v:e}"))
-}
-/// `Float.toString`.
-pub fn java_float(v: f32) -> String {
-    java_float_text(f64::from(v), &format!("{v}"), &format!("{v:e}"))
-}
-fn java_float_text(v: f64, plain: &str, sci: &str) -> String {
-    if v.is_nan() {
-        return "NaN".into();
-    }
-    if v.is_infinite() {
-        return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0.0" } else { "0.0" }.into();
-    }
-    let a = v.abs();
-    if (1.0e-3..1.0e7).contains(&a) {
-        if plain.contains('.') {
-            plain.to_owned()
-        } else {
-            format!("{plain}.0")
-        }
-    } else {
-        let (mantissa, exponent) = sci.split_once('e').unwrap_or((sci, "0"));
-        if !mantissa.contains('.') {
-            // Java also considers two-digit decimals when one digit round-trips,
-            // choosing the closest value. Padding Rust's choice loses that step
-            // for tiny subnormals (Float.MIN_VALUE is 1.4E-45, not 1.0E-45).
-            return format!("{v:.1e}").replace('e', "E");
-        }
-        format!("{mantissa}E{exponent}")
-    }
-}
+use horizon_core::java_number::{double_to_string, float_to_string};
 
-/// `SnbtGrammar.escapeControlCharacters`.
-fn escape_control(c: char) -> Option<&'static str> {
+/// `SnbtGrammar.escapeControlCharacters`: the named escapes, and for any
+/// other character below a space, `x` plus two uppercase hex digits.
+fn escape_control(c: char) -> Option<String> {
     Some(match c {
-        '\u{8}' => "b",
-        '\u{c}' => "f",
-        '\n' => "n",
-        '\r' => "r",
-        '\t' => "t",
+        '\u{8}' => "b".to_owned(),
+        '\u{c}' => "f".to_owned(),
+        '\n' => "n".to_owned(),
+        '\r' => "r".to_owned(),
+        '\t' => "t".to_owned(),
+        c if c < ' ' => format!("x{:02X}", c as u32),
         _ => return None,
     })
 }
@@ -62,7 +29,7 @@ pub fn quote_and_escape(input: &str) -> String {
             match escape_control(c) {
                 Some(e) => {
                     out.push('\\');
-                    out.push_str(e);
+                    out.push_str(&e);
                 }
                 None => out.push(c),
             }
@@ -94,7 +61,7 @@ fn unquoted_key(key: &str) -> bool {
     // `[A-Za-z._]+[A-Za-z0-9._+-]*`
     first_ok && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
-pub fn string_of(t: &crate::nbt::JavaString) -> String {
+pub fn string_of(t: &horizon_core::nbt::JavaString) -> String {
     t.to_string_lossy()
 }
 
@@ -112,11 +79,11 @@ fn visit(tag: &Tag, out: &mut String) {
         Tag::Int(v) => out.push_str(&v.to_string()),
         Tag::Long(v) => out.push_str(&format!("{v}L")),
         Tag::Float(v) => {
-            out.push_str(&java_float(f32::from_bits(*v)));
+            out.push_str(&float_to_string(f32::from_bits(*v)));
             out.push('f');
         }
         Tag::Double(v) => {
-            out.push_str(&java_double(f64::from_bits(*v)));
+            out.push_str(&double_to_string(f64::from_bits(*v)));
             out.push('d');
         }
         Tag::String(s) => out.push_str(&quote_and_escape(&string_of(s))),
@@ -182,6 +149,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_characters_escape_named_or_as_hex() {
+        // `SnbtGrammar.escapeControlCharacters`: b/t/n/f/r by name, any
+        // other character below a space as `\x` plus two uppercase hex
+        // digits (`HexFormat.of().withUpperCase()`).
+        assert_eq!(
+            quote_and_escape("\u{8}\t\n\u{c}\r\u{1}\u{b}\u{1f}"),
+            "\"\\b\\t\\n\\f\\r\\x01\\x0B\\x1F\""
+        );
+        assert_eq!(to_snbt(&Tag::String("\u{0}end".into())), "\"\\x00end\"");
+    }
+
+    #[test]
     fn scientific_text_selects_the_closest_two_digit_decimal() {
         for (bits, expected) in [
             (1, "1.4E-45"),
@@ -193,7 +172,7 @@ mod tests {
             for (sign, prefix) in [(0, ""), (1 << 31, "-")] {
                 let bits = bits | sign;
                 assert_eq!(
-                    java_float(f32::from_bits(bits)),
+                    float_to_string(f32::from_bits(bits)),
                     format!("{prefix}{expected}")
                 );
                 assert_eq!(to_snbt(&Tag::Float(bits)), format!("{prefix}{expected}f"));
@@ -208,7 +187,7 @@ mod tests {
             for (sign, prefix) in [(0, ""), (1 << 63, "-")] {
                 let bits = bits | sign;
                 assert_eq!(
-                    java_double(f64::from_bits(bits)),
+                    double_to_string(f64::from_bits(bits)),
                     format!("{prefix}{expected}")
                 );
                 assert_eq!(to_snbt(&Tag::Double(bits)), format!("{prefix}{expected}d"));

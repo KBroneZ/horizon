@@ -1,6 +1,7 @@
 //! Per-state gameplay facts exported from vanilla's own block-state accessors
 //! (`gameplay-facts.json`), indexed by registry state ID.
 mod decode;
+mod snapshot;
 use crate::Result;
 use horizon_world::{
     level::{Behaviours, GameplayStateSource},
@@ -20,6 +21,8 @@ pub enum Fluid {
     None,
     Water,
     Lava,
+    /// A mod's world fluid: a fluid to a bucket's ray, neither water nor lava to anything else.
+    Modded,
 }
 #[derive(Clone, Debug)]
 pub struct Sounds {
@@ -31,10 +34,19 @@ pub struct Sounds {
     pub hit: Arc<str>,
     pub fall: Arc<str>,
 }
+/// `SignBlockEntity.createDefaultSignText` of a content sign: the `DyeColor` id and glow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SignTextDefaults {
+    pub color: u8,
+    pub glowing: bool,
+}
 #[derive(Clone, Debug)]
 pub struct StateFacts {
     pub name: Arc<str>,
     pub emission: u8,
+    /// The block declares `dynamic_light`: its parts' `light_emission` answers what a cell emits
+    /// (`IBlockExtension.hasDynamicLightEmission`); `emission` is the light of a cell without one.
+    pub dynamic_light: bool,
     pub dampening: u8,
     pub skylight_down: bool,
     pub shape_occlusion: bool,
@@ -46,10 +58,16 @@ pub struct StateFacts {
     pub random_ticks: bool,
     pub block_entity: bool,
     pub render_shape: RenderShape,
+    /// Whether the breaking crack is drawn on the block (`false`: a content
+    /// block declared `destroy_overlay: false`).
+    pub destroy_overlay: bool,
     pub full_collision: bool,
     pub friction: f32,
     pub explosion_resistance: f32,
     pub item: Arc<str>,
+    /// The item pick-block takes (`BlockState.getCloneItemStack`): `item` unless the block
+    /// declares its own, as a crop picks its seed.
+    pub pick_item: Arc<str>,
     pub sounds: Sounds,
     pub fluid: Fluid,
     /// Fluid amount 1..=8 (8 = source/falling surface), 0 when there is no fluid.
@@ -283,12 +301,54 @@ pub struct BlockFacts {
     pub air: BlockStateId,
     /// Each sign block's `SignBlock.getWoodType` name.
     pub woods: HashMap<Arc<str>, Arc<str>>,
+    /// The text a new sign of a content block starts with, for the signs that declare it.
+    pub sign_texts: HashMap<Arc<str>, SignTextDefaults>,
 }
 impl BlockFacts {
     pub fn load(root: &Path, registry: &BlockRegistry) -> Result<Self> {
         let behaviours: Value =
             horizon_world::json_file::read(&root.join("block-behaviours.json"))?;
         Self::load_with_behaviour_json(root, registry, &behaviours)
+    }
+
+    /// The facts from the game folder's snapshot (`Behaviours::set_cache_dir`)
+    /// when one matches this build, the block sources under `root` and
+    /// `registry`; `None` otherwise, and the caller loads them from the sources.
+    pub fn load_snapshot(root: &Path, registry: &BlockRegistry) -> Option<Self> {
+        snapshot::load_in(
+            horizon_world::level::data::snapshots::dir()?,
+            root,
+            registry,
+        )
+    }
+
+    /// Keep these facts, loaded from `root` and `registry`, for
+    /// [`Self::load_snapshot`]: the copy now, the key, the compression and
+    /// the write on a thread of their own. `stamps_before` is
+    /// `snapshots::source_stamps(root)` taken before the facts were loaded;
+    /// if the sources changed since, nothing is written, so the snapshot's
+    /// key cannot describe other bytes than these facts came from. Without
+    /// a cache folder, or on any error, nothing is written either.
+    pub fn store_snapshot(
+        &self,
+        root: &Path,
+        registry: &'static BlockRegistry,
+        stamps_before: &horizon_world::level::data::snapshots::SourceStamps,
+    ) {
+        if let Some(dir) = horizon_world::level::data::snapshots::dir()
+            && let Err(error) =
+                snapshot::store_in_background(dir, root, registry, self, stamps_before)
+        {
+            log::debug!("block facts snapshot not written: {error}");
+        }
+    }
+
+    /// Block until every background snapshot write from [`Self::store_snapshot`]
+    /// has finished. The game never needs this (a later start either finds the
+    /// snapshot or loads from the sources); a short-lived tool warming the
+    /// cache does, so its exit cannot abandon the write.
+    pub fn wait_for_snapshot_writes() {
+        snapshot::wait_for_writes();
     }
 
     /// Load both tables from one resource root, sharing each JSON decode.
@@ -420,6 +480,21 @@ impl BlockFacts {
                 ))
             })
             .collect();
+        let sign_texts = behaviours["blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| {
+                let fields = &b["fields"];
+                Some((
+                    Arc::from(b["name"].as_str()?),
+                    SignTextDefaults {
+                        color: u8::try_from(fields["sign_text_color"].as_u64()?).ok()?,
+                        glowing: fields["sign_text_glow"].as_bool()?,
+                    },
+                ))
+            })
+            .collect();
         let mut names: HashMap<String, Arc<str>> = HashMap::new();
         let mut intern = |s: &str| -> Arc<str> {
             if let Some(name) = names.get(s) {
@@ -438,32 +513,7 @@ impl BlockFacts {
             }
             let state = registry.state(id).ok_or("missing registry state")?;
             let sound = &entry.sound;
-            let prop = |k: &str| state.properties.get(k).map(String::as_str);
-            let (fluid, fluid_level, fluid_falling) = match state.name.as_str() {
-                "minecraft:water" | "minecraft:lava" => {
-                    let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let kind = if state.name == "minecraft:water" {
-                        Fluid::Water
-                    } else {
-                        Fluid::Lava
-                    };
-                    // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
-                    if level == 0 {
-                        (kind, 8, false)
-                    } else if level >= 8 {
-                        (kind, 8, true)
-                    } else {
-                        (kind, 8 - level, false)
-                    }
-                }
-                "minecraft:bubble_column"
-                | "minecraft:kelp"
-                | "minecraft:kelp_plant"
-                | "minecraft:seagrass"
-                | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
-                _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
-                _ => (Fluid::None, 0, false),
-            };
+            let (fluid, fluid_level, fluid_falling) = fluid_of(state);
             let air = matches!(
                 state.name.as_str(),
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -491,6 +541,7 @@ impl BlockFacts {
                 outline_edges,
                 name: intern(&state.name),
                 emission: entry.emission.as_f64().unwrap_or(0.0) as u8,
+                dynamic_light: entry.dynamic_light,
                 dampening: entry.dampening.as_f64().unwrap_or(0.0) as u8,
                 skylight_down: entry.skylight_down,
                 shape_occlusion: entry.shape_occlusion,
@@ -506,10 +557,18 @@ impl BlockFacts {
                     Some("ENTITYBLOCK_ANIMATED") => RenderShape::Animated,
                     _ => RenderShape::Model,
                 },
+                destroy_overlay: !entry.no_destroy_overlay,
                 full_collision: entry.full_collision,
                 friction: entry.friction as f32,
                 explosion_resistance: entry.explosion_resistance as f32,
                 item: intern(entry.item.as_deref().unwrap_or("minecraft:air")),
+                pick_item: intern(
+                    entry
+                        .pick_item
+                        .as_deref()
+                        .or(entry.item.as_deref())
+                        .unwrap_or("minecraft:air"),
+                ),
                 sounds: Sounds {
                     volume: sound.volume as f32,
                     pitch: sound.pitch as f32,
@@ -522,7 +581,7 @@ impl BlockFacts {
                 fluid,
                 fluid_level,
                 fluid_falling,
-                waterlogged: prop("waterlogged") == Some("true"),
+                waterlogged: is_waterlogged(state),
                 random_offset: entry.offset,
                 outline_offset: entry.outline_offset.unwrap_or(entry.offset),
                 legacy_solid: behaviour_states[index][1].as_u64().unwrap_or(0) & 1 != 0,
@@ -541,6 +600,7 @@ impl BlockFacts {
                     .default_state("minecraft:air")
                     .ok_or("missing air")?,
                 woods,
+                sign_texts,
             },
             extra,
         ))
@@ -557,12 +617,59 @@ impl BlockFacts {
     pub fn wood_type(&self, block: &str) -> Option<&str> {
         self.woods.get(block).map(|wood| &**wood)
     }
+    /// A content sign's default text, when it declares one.
+    pub fn sign_text(&self, block: &str) -> Option<SignTextDefaults> {
+        self.sign_texts.get(block).copied()
+    }
     pub fn is_air(&self, id: BlockStateId) -> bool {
         matches!(
             &*self.get(id).name,
             "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
         )
     }
+}
+
+/// A state's fluid, its amount and whether it falls. Read from the state
+/// and the mod fluids registered now, never kept in the facts snapshot.
+fn fluid_of(state: &horizon_world::chunk::BlockState) -> (Fluid, u8, bool) {
+    let prop = |k: &str| state.properties.get(k).map(String::as_str);
+    match state.name.as_str() {
+        "minecraft:water" | "minecraft:lava" => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let kind = if state.name == "minecraft:water" {
+                Fluid::Water
+            } else {
+                Fluid::Lava
+            };
+            // LiquidBlock: level 0 is the source; 1..7 flowing; >=8 falling.
+            if level == 0 {
+                (kind, 8, false)
+            } else if level >= 8 {
+                (kind, 8, true)
+            } else {
+                (kind, 8 - level, false)
+            }
+        }
+        "minecraft:bubble_column"
+        | "minecraft:kelp"
+        | "minecraft:kelp_plant"
+        | "minecraft:seagrass"
+        | "minecraft:tall_seagrass" => (Fluid::Water, 8, false),
+        _ if prop("waterlogged") == Some("true") => (Fluid::Water, 8, false),
+        name if horizon_world::fluid::mod_fluid_named(name).is_some() => {
+            let level: u8 = prop("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+            match level {
+                0 => (Fluid::Modded, 8, false),
+                1..=7 => (Fluid::Modded, 8 - level, false),
+                _ => (Fluid::Modded, 8, true),
+            }
+        }
+        _ => (Fluid::None, 0, false),
+    }
+}
+
+fn is_waterlogged(state: &horizon_world::chunk::BlockState) -> bool {
+    state.properties.get("waterlogged").map(String::as_str) == Some("true")
 }
 
 impl GameplayStateSource for decode::Entry<'_> {
