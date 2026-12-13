@@ -115,6 +115,15 @@ fn font() -> Font {
     )
 }
 
+/// `Text::copyable` with English's `chat.square_brackets`, so these tests need no game assets.
+fn copyable(value: String) -> Text {
+    let brackets = crate::lang::Language::of(
+        crate::lang::DEFAULT,
+        [("chat.square_brackets".to_owned(), "[%s]".to_owned())],
+    );
+    crate::lang::scoped(brackets, || Text::copyable(value)).0
+}
+
 fn add(chat: &mut Chat, font: &Font, content: Text) {
     for content in font.wrap_components(&content, chat.max_width()) {
         chat.lines.push_front(Line {
@@ -187,7 +196,7 @@ fn clicking_seed_copies_the_raw_value_only_inside_the_link() {
     let font = font();
     for seed in [1, -42, i64::MIN, i64::MAX] {
         let mut chat = Chat::default();
-        let seed_text = Text::copyable(seed.to_string()).with_color(text::GOLD);
+        let seed_text = copyable(seed.to_string()).with_color(text::GOLD);
         assert_eq!(seed_text.plain(), format!("[{seed}]"));
         assert_eq!(seed_text.spans[0].style.color, Some(text::GOLD));
         assert_eq!(seed_text.spans[1].style.color, Some(text::GREEN));
@@ -208,6 +217,37 @@ fn clicking_seed_copies_the_raw_value_only_inside_the_link() {
             assert_eq!(chat.click_at(&font, 360, x, y), None, "{x}, {y}");
         }
     }
+}
+
+#[test]
+fn shift_clicking_the_seed_link_has_the_value_to_type() {
+    let font = font();
+    let seed = i64::MIN;
+    let mut chat = Chat::default();
+    // The `/seed` line as the command builds it: the link is the message's argument.
+    add(
+        &mut chat,
+        &font,
+        Text::literal("Seed: ").append(copyable(seed.to_string())),
+    );
+    let link = ClickEvent::CopyToClipboard(seed.to_string());
+    let mut linked = 0;
+    let mut x = 0.0;
+    while x < 400.0 {
+        if let Some(style) = chat.style_at(&font, 360, x, 315.0)
+            && style.click == Some(link.clone())
+        {
+            // ChatScreen.handleComponentClicked with Shift held types this into the box.
+            assert_eq!(
+                style.insertion.as_deref(),
+                Some(seed.to_string().as_str()),
+                "at {x}"
+            );
+            linked += 1;
+        }
+        x += 0.5;
+    }
+    assert!(linked > 0, "the seed number is a link");
 }
 
 #[test]
@@ -1575,4 +1615,36 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     }
     assert!(over_100, "one message must wrap into more than 100 lines");
     assert!((2..100).contains(&few_lines), "got {few_lines}");
+}
+
+/// `ComponentRenderUtils.clipText`: a prompt wider than the chat width is cut
+/// at the width left after the ellipsis and ends in "..."; one that fits is
+/// drawn whole.
+#[test]
+fn an_overlong_prompt_is_clipped_with_an_ellipsis_at_the_chat_width() {
+    let font = font();
+    let chat = Chat::default();
+    let plain = Style::default();
+    let a = font.advance('a', &plain);
+    let dot = font.advance('.', &plain);
+    assert!(a > 0.0 && dot > 0.0, "the test font measures its glyphs");
+    let max_width = chat.options.width_px() as f32;
+    let kept = ((max_width - 3.0 * dot) / a).floor() as usize;
+    let drawn = |prompt: Text| {
+        chat.prompt_above(&font, 200, prompt, 1)
+            .into_iter()
+            .find_map(|d| match d {
+                GuiDraw::Text { text, .. } => Some(text.plain()),
+                _ => None,
+            })
+            .expect("the prompt row draws its text")
+    };
+    assert_eq!(
+        drawn(Text::literal("Chat is restricted")),
+        "Chat is restricted"
+    );
+    let text = drawn(Text::literal("a".repeat(kept + 5)));
+    assert_eq!(text, format!("{}...", "a".repeat(kept)));
+    let width: f32 = text.chars().map(|c| font.advance(c, &plain)).sum();
+    assert!(width <= max_width, "{width} within {max_width}");
 }

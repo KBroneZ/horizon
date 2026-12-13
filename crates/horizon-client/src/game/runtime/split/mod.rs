@@ -1,3 +1,4 @@
+// game-module-visibility: pub(crate)
 //! Splitscreen (in parts; arismoko/horizon#3541): more players on this computer in P1's world, each its own `Game`
 //! in this process that joins P1's server thread through memory. Every player renders offscreen
 //! on one device and the window's compositor copies their frames into their views (halves for
@@ -121,6 +122,8 @@ pub(super) struct Split<'a> {
     /// monitor, and P1's.
     windows: Vec<layout::Window>,
     p1_window: u8,
+    /// P1's name for the profile pages (`sync_profiles`).
+    p1_name: horizon_client::split_profiles::FirstPlayer,
     /// Seats in the order their views fill a shared window.
     order: Vec<usize>,
     /// Seats represented by the open Setup draft, to detect join/leave changes.
@@ -191,6 +194,7 @@ impl<'a> Split<'a> {
                 placement: Placement::Free(None),
             }],
             p1_window: 1,
+            p1_name: Default::default(),
             order: Vec::new(),
             setup_seats: Vec::new(),
             window1_shown: true,
@@ -432,12 +436,14 @@ impl<'a> Split<'a> {
         self.applied.clear();
         self.order.clear();
         self.setup_seats.clear();
+        self.host.split_hud.alone();
         if !watching {
             self.stop_routing();
         }
         self.p1_window = 1;
         self.windows.truncate(1);
-        self.surfaces.truncate(1);
+        // Window 1 is the first surface, and the only one numbered 1.
+        self.close_surfaces(|s| s.key == 1);
         let Some(main) = self.surfaces.pop() else {
             return Ok(());
         };
@@ -595,6 +601,25 @@ impl<'a> Split<'a> {
             renderer.wait_submissions();
         }
     }
+}
+
+/// Splitscreen's `Split` is the app of a game with players: registered with the engine's app
+/// hook (`loading_screen::app_hook`) at startup.
+impl<'a> super::loading_screen::app_hook::GameApp<'a> for Split<'a> {
+    fn game(&mut self) -> &mut Game<'a> {
+        &mut self.host
+    }
+    fn into_game(self: Box<Self>) -> Game<'a> {
+        self.host
+    }
+}
+
+fn app<'a>(game: Game<'a>) -> Box<dyn super::loading_screen::app_hook::GameApp<'a> + 'a> {
+    Box::new(Split::new(game))
+}
+
+pub(crate) fn register() {
+    super::loading_screen::app_hook::register(app);
 }
 
 impl ApplicationHandler for Split<'_> {
@@ -805,6 +830,9 @@ impl ApplicationHandler for Split<'_> {
             self.turn(i + 1);
             // One set of speakers: P1's volume.
             self.guests[i].game.audio.master = master;
+            let device = self.host.audio.device();
+            self.guests[i].game.audio.follow_device(device);
+            self.guests[i].game.ui.options.set_split_output(device);
             self.guests[i].game.about_to_wait(event_loop);
             // A player's game stops the event loop on an error, as P1's does: say why.
             if let Some(e) = &self.guests[i].game.error {

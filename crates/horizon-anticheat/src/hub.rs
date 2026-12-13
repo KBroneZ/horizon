@@ -8,15 +8,24 @@ use horizon_anticheat::{Check, Config, Player, Strikes};
 use horizon_client_lib::collisions::SceneCollisions;
 use horizon_client_lib::lan::guest::Guest;
 use horizon_client_lib::lan::hub::{HostEvent, Hub, TickCtx};
-use horizon_client_lib::lan::prediction::Over;
+use horizon_client_lib::lan::prediction::{self, LagCredit, MoveBoundary, Over};
+use horizon_client_lib::lan::recorder::Recorder;
 use horizon_client_lib::lan::watch::{GroundRefusal, Watch};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_core::nbt::{JavaString, Tag};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Window over which repeated anticheat kicks escalate a player's reconnect cooldown.
+const KICK_COOLDOWN_WINDOW: Duration = Duration::from_secs(30 * 60);
+/// A server tick this long is a stall: the timer judges nothing through it, and for
+/// [`AFTER_STALL`] hub ticks after it (2 s at 20 a second), while the backlog it left is heard.
+const STALL: Duration = Duration::from_millis(250);
+const AFTER_STALL: u64 = 40;
 
 pub struct Anticheat {
     pub config: Config,
@@ -24,20 +33,117 @@ pub struct Anticheat {
     log: Option<LogWriter>,
     /// The players' kicks by check, read from `strikes` at the first kick.
     strikes: Option<StrikeStore>,
+    /// Recent kicks per player UUID: `(kicks_in_window, last_kick, blocked_until)`.
+    kick_cooldowns: HashMap<u128, (u32, Instant, Instant)>,
+    /// The backlog credit of players who left, with the hub tick they left on, for
+    /// [`prediction::LAG_FLOOR_EVERY`]: a reconnect doesn't hand a client a new one.
+    lag_credits: HashMap<u128, (LagCredit, u64)>,
     /// When the previous server tick started, for the timer's balance.
-    last_tick: Option<Instant>,
+    pub(super) last_tick: Option<Instant>,
+    /// The hub tick up to which the timer flags nothing: a server tick over [`STALL`] has just
+    /// handed the client's ticks of the stall in a heap.
+    stalled_until: u64,
     tick_rate: f32,
+    /// `[anticheat.recorder]`, when it is on.
+    pub recorder: Option<Box<Recorder>>,
 }
 
 impl Anticheat {
     pub fn new(config: Config) -> Self {
+        let recorder = config.recorder.enabled.then(|| {
+            let mut settings = config.clone();
+            (settings.log, settings.strikes, settings.recorder.dir) =
+                (String::new(), String::new(), String::new());
+            let settings = format!("{settings:#?}");
+            let recorder_config = &config.recorder;
+            Box::new(Recorder::new(
+                horizon_client_lib::lan::recorder::RecorderConfig {
+                    enabled: recorder_config.enabled,
+                    dir: recorder_config.dir.clone(),
+                    before_seconds: recorder_config.before_seconds,
+                    after_seconds: recorder_config.after_seconds,
+                    max_seconds: recorder_config.max_seconds,
+                    sample_rate: recorder_config.sample_rate,
+                    min_free_gb: recorder_config.min_free_gb,
+                    max_mb_per_day: recorder_config.max_mb_per_day,
+                    retention_days: recorder_config.retention_days,
+                },
+                settings,
+            ))
+        });
         Self {
+            recorder,
             config,
             log: None,
             strikes: None,
+            kick_cooldowns: HashMap::new(),
+            lag_credits: HashMap::new(),
             last_tick: None,
+            stalled_until: 0,
             tick_rate: 20.0,
         }
+    }
+
+    /// A guest admitted at hub tick `now`: one that left within [`prediction::LAG_FLOOR_EVERY`]
+    /// comes back with the backlog credit it left with, topped up, on a record made now, before any
+    /// packet of its can make one.
+    pub(super) fn admitted(&mut self, g: &mut Guest, now: u64) {
+        if let Some(lag) = self.returning_lag_credit(g.uuid, now) {
+            g.record.get_or_insert_default().set_lag(lag);
+        }
+    }
+
+    /// Keeps the backlog credit of guest `g`, leaving at hub tick `now`, for its reconnect. A
+    /// credit no replay spent and no top-up marks needs nothing kept.
+    pub(super) fn keep_lag_credit(&mut self, g: &Guest, now: u64) {
+        self.lag_credits
+            .retain(|_, &mut (_, left)| now.saturating_sub(left) < prediction::LAG_FLOOR_EVERY);
+        let lag = LagCredit::of(g.replay.as_deref(), g.record.as_deref());
+        if lag != LagCredit::default() {
+            self.lag_credits.insert(g.uuid, (lag, now));
+        }
+    }
+
+    /// The backlog credit player `uuid` comes back with at hub tick `now`, topped up: the one it
+    /// left with, if it left within [`prediction::LAG_FLOOR_EVERY`].
+    fn returning_lag_credit(&mut self, uuid: u128, now: u64) -> Option<LagCredit> {
+        let (mut lag, left) = self.lag_credits.remove(&uuid)?;
+        (now.saturating_sub(left) < prediction::LAG_FLOOR_EVERY).then(|| {
+            lag.top_up(now);
+            lag
+        })
+    }
+
+    /// Records an anticheat kick for `uuid` and returns the reconnect cooldown to enforce
+    /// (0 on the 1st kick in 30m, then 1m, 5m, 15m on repeat kicks).
+    fn record_kick_cooldown(&mut self, uuid: u128, now: Instant) -> Duration {
+        let prev = self
+            .kick_cooldowns
+            .get(&uuid)
+            .copied()
+            .filter(|&(_, last, _)| now.saturating_duration_since(last) <= KICK_COOLDOWN_WINDOW)
+            .map_or(0, |(n, _, _)| n);
+        let kicks = prev.saturating_add(1);
+        let wait = match kicks {
+            0 | 1 => Duration::ZERO,
+            2 => Duration::from_secs(60),
+            3 => Duration::from_secs(300),
+            _ => Duration::from_secs(900),
+        };
+        self.kick_cooldowns.insert(uuid, (kicks, now, now + wait));
+        wait
+    }
+
+    /// Remaining reconnect cooldown for `uuid`, if any.
+    fn reconnect_wait(&mut self, uuid: u128, now: Instant) -> Option<Duration> {
+        let &(_, last, until) = self.kick_cooldowns.get(&uuid)?;
+        if until > now {
+            return Some(until.saturating_duration_since(now));
+        }
+        if now.saturating_duration_since(last) > KICK_COOLDOWN_WINDOW {
+            self.kick_cooldowns.remove(&uuid);
+        }
+        None
     }
 
     fn write_log(&mut self, line: &str) {
@@ -62,15 +168,7 @@ impl Anticheat {
             let Ok(thread) = std::thread::Builder::new()
                 .name("anticheat-log".into())
                 .spawn(move || {
-                    // The lines waiting are written together, flushed once none is left.
-                    let mut file = std::io::BufWriter::new(file);
-                    while let Ok(entry) = lines.recv() {
-                        let _ = file.write_all(entry.as_bytes());
-                        for entry in lines.try_iter() {
-                            let _ = file.write_all(entry.as_bytes());
-                        }
-                        let _ = file.flush();
-                    }
+                    write_log_loop(path, file, lines, ANTICHEAT_LOG_MAX_BYTES);
                 })
             else {
                 return;
@@ -201,6 +299,17 @@ fn carries_player(kind: &str, at: [f64; 3], player: [f64; 3]) -> bool {
         && (-1.0..=4.5).contains(&up)
 }
 
+/// Whether a moving piston (piston/slime elevator or flying machine) is within reach of `player`,
+/// matching `game::network::prediction`'s `moving_pistons` excuse so `ground` doesn't judge a
+/// player standing on a block mid-transition.
+fn near_moving_piston<T>(pistons: &[([i32; 3], T)], player: [f64; 3]) -> bool {
+    pistons.iter().any(|(p, _)| {
+        (f64::from(p[0]) + 0.5 - player[0]).abs() <= 2.5
+            && (f64::from(p[2]) + 0.5 - player[2]).abs() <= 2.5
+            && (player[1] - (f64::from(p[1]) + 0.5)).abs() <= 2.5
+    })
+}
+
 fn text(s: &str, color: &str) -> Tag {
     Tag::compound([
         ("text", Tag::String(JavaString::from(s))),
@@ -242,6 +351,9 @@ impl On<'_> {
     fn anticheat_tick(&mut self, ac: &mut Anticheat, tick_rate: f32) {
         let now = Instant::now();
         let elapsed = ac.last_tick.replace(now).map(|t| now - t);
+        if elapsed.is_some_and(|e| e > STALL) {
+            ac.stalled_until = self.ticks + AFTER_STALL;
+        }
         if !ac.config.runs(Check::Timer) {
             return;
         }
@@ -282,18 +394,30 @@ impl On<'_> {
             return;
         }
         let (rate, config) = (ac.tick_rate, &ac.config.timer);
+        // A tick end heard while the server is stuck in a tick (the client's ticks of a stall
+        // handled before the next tick credits its time), or just after one, is no fast client.
+        let stalled =
+            self.ticks < ac.stalled_until || ac.last_tick.is_some_and(|t| t.elapsed() > STALL);
         if let Some(ahead) = self
             .guests
             .update(i, |g| player(g).timer.tick_end(rate, config))
+            .filter(|_| !stalled)
         {
-            self.flag(
-                ac,
-                i,
-                Check::Timer,
-                1.0,
-                &format!("{ahead:.0} ms ahead"),
-                events,
-            );
+            // Count only the first timer flag per 10-second wall-clock window with weight 2,
+            // so lag-spike bursts do not stack onto clean connections.
+            if self
+                .guests
+                .update(i, |g| player(g).timer.take_flag_window())
+            {
+                self.flag(
+                    ac,
+                    i,
+                    Check::Timer,
+                    2.0,
+                    &format!("{ahead:.0} ms ahead"),
+                    events,
+                );
+            }
         }
     }
 
@@ -393,7 +517,11 @@ impl On<'_> {
         }
         // The same claim again, standing still where one was dropped: dropped again, without a flag.
         // A client on a block the server doesn't have sends one with every turn of its head.
-        if still && player_ref(&self.guests[i]).and_then(|p| p.ground_refused) == Some(to) {
+        // A client on a block the server doesn't have (a ghost block) was just told what is under
+        // it: until that arrives, every move claims the ground again.
+        if (still && player_ref(&self.guests[i]).and_then(|p| p.ground_refused) == Some(to))
+            || self.ghost_grace(i, to)
+        {
             let logs_only = ac.config.ground.setback == 0.0;
             return (!logs_only).then_some(GroundRefusal::Again);
         }
@@ -432,13 +560,14 @@ impl On<'_> {
         let g = &self.guests[i];
         !g.on_ground
             && (g.motion.as_ref().is_some_and(|m| m.fall_distance > 0.0)
-                || g.moves.iter().any(|(moved, _)| moved[1] < 0.0))
+                || g.moves.iter().any(|m| m.to[1] < m.from[1]))
     }
 
     /// Whether something at `to` can hold guest `i` up; None: not judged. Only blocks that can't hold
     /// anyone are judged: nothing but air and fluids around the feet, and no collision a tenth of a block
     /// below. Anything else (powder snow, scaffolding, a block the server doesn't have yet) and a boat,
-    /// minecart, shulker or happy ghast under the player: not judged.
+    /// minecart, shulker or happy ghast under the player: not judged. A block beside the feet that
+    /// goes on up past them (a wall, a shaft's side) is no ground: a fall along one is judged.
     fn ground_holds(&self, i: usize, to: [f64; 3], ctx: &TickCtx) -> Option<bool> {
         let g = &self.guests[i];
         // No fall damage to skip.
@@ -453,11 +582,24 @@ impl On<'_> {
         let lo =
             [to[0] - half - 0.0625, to[1] - 0.6, to[2] - half - 0.0625].map(|v| v.floor() as i32);
         let hi = [to[0] + half + 0.0625, to[1], to[2] + half + 0.0625].map(|v| v.floor() as i32);
+        let empty = |x: i32, y: i32, z: i32| {
+            let state = ctx.world.block(x, y, z).0;
+            self.encoder.is_air(state) || self.encoder.has_fluid(state)
+        };
+        // Whether the body is over the cell along an axis, by more than a move may enter a block
+        // (`Hub::collide` refuses 1.0E-5).
+        let over = |at: f64, cell: i32| {
+            at - half + 1.0e-4 < f64::from(cell + 1) && at + half - 1.0e-4 > f64::from(cell)
+        };
         for x in lo[0]..=hi[0] {
             for z in lo[2]..=hi[2] {
+                let beside = !(over(to[0], x) && over(to[2], z));
                 for y in lo[1]..=hi[1] {
-                    let state = ctx.world.block(x, y, z).0;
-                    if !self.encoder.is_air(state) && !self.encoder.has_fluid(state) {
+                    // A block under the body may hold it whatever its shape, and one beside it by
+                    // its top (an edge the body is a hair off). With a block on top of it, it is a
+                    // wall: every fall down a shaft or a cliff's face went unjudged for it, and a
+                    // no-fall's claims there stood.
+                    if !empty(x, y, z) && !(beside && !empty(x, y + 1, z)) {
                         return None;
                     }
                 }
@@ -467,6 +609,7 @@ impl On<'_> {
             .entities
             .iter()
             .any(|e| carries_player(&e.kind, e.position, to))
+            || near_moving_piston(&ctx.world.moving_pistons, to)
         {
             return None;
         }
@@ -513,30 +656,90 @@ impl On<'_> {
         conn: u32,
         over: &Over,
         agreed: [f64; 3],
+        blatant_boundary: Option<MoveBoundary>,
+        dimension: &str,
+        using: &str,
     ) -> Vec<HostEvent> {
         let mut events = Vec::new();
+        // The item the server has the player using when the ticks were played (`none`, or its name
+        // and the ticks so far): its slowdown is in the replay, so a line with the replay a fifth
+        // as fast as the client tells which item the server thought was in use.
+        let dimension = &format!("{dimension}, using {using}");
         if let Some(i) = self.guests.iter().position(|g| g.conn == conn) {
-            let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
-            // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
-            let worst = over
-                .at_worst
-                .map_or(String::new(), |p| format!("; {}", p.describe()));
-            let detail = format!(
-                "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
-                over.worst, over.ticks
-            );
-            let weight = over.weight;
-            self.flag_to(
-                ac,
-                i,
-                Check::Prediction,
-                weight,
-                &detail,
-                &mut events,
-                Some(agreed),
-            );
+            // Evaluate Blatant first so its anchored `gross_from` setback takes precedence if both act.
+            if over.gross > 0 && ac.config.runs(Check::Blatant) {
+                let gticks = if over.gross == 1 { "tick" } else { "ticks" };
+                let gworst = over.gross_worst.map_or(String::new(), |p| {
+                    format!("; {}, dim {dimension}", p.describe())
+                });
+                let kind = if over.gross_air {
+                    "air flight exceeded replay"
+                } else {
+                    "ground speed exceeded replay"
+                };
+                let gdetail = format!("{kind} ({} {gticks}{gworst})", over.gross);
+                self.flag_to(
+                    ac,
+                    i,
+                    Check::Blatant,
+                    over.gross as f32,
+                    &gdetail,
+                    &mut events,
+                    Some((over.gross_from.unwrap_or(agreed), blatant_boundary)),
+                );
+                self.blatant_shadow(ac, i, over.gross, over.gross_weight);
+            }
+            if over.ticks > 0 && ac.config.runs(Check::Prediction) {
+                let ticks = if over.ticks == 1 { "tick" } else { "ticks" };
+                // The worst tick as played, so the log tells a lag, a glide or a ladder from a cheat.
+                let worst = over.at_worst.map_or(String::new(), |p| {
+                    format!("; {}, dim {dimension}", p.describe())
+                });
+                let detail = format!(
+                    "moved up to {:.3} blocks off what its keys allow ({} {ticks}{worst})",
+                    over.worst, over.ticks
+                );
+                let weight = over.weight;
+                self.flag_to(
+                    ac,
+                    i,
+                    Check::Prediction,
+                    weight,
+                    &detail,
+                    &mut events,
+                    Some((agreed, None)),
+                );
+            }
         }
         events
+    }
+
+    /// Blatant's shadow score ([`horizon_anticheat::shadow`]): guest `i`'s `ticks` gross ticks,
+    /// weighing `weight`. A would-be kick is a line in the log and nothing else.
+    fn blatant_shadow(&mut self, ac: &mut Anticheat, i: usize, ticks: u32, weight: f32) {
+        let now = self.ticks;
+        if !self.guests[i].left_reason.is_empty() {
+            return;
+        }
+        let config = &ac.config.blatant;
+        let Some((would, name)) = self.guests.update(i, |g| {
+            let would = player(g).shadow.add(config, ticks, weight, now);
+            would.map(|would| (would, g.name.clone()))
+        }) else {
+            return;
+        };
+        let (kick, window) = (config.shadow_kick, config.shadow_window_s);
+        let why = match (would.by_level, would.by_count) {
+            (true, true) => format!(
+                "level {:.1} of {kick}, and {} gross ticks in {window} s",
+                would.level, would.recent
+            ),
+            (true, false) => format!("level {:.1} of {kick}", would.level),
+            _ => format!("{} gross ticks in {window} s", would.recent),
+        };
+        ac.write_log(&format!(
+            "{name} would be kicked by blatant's shadow score ({why}); log only"
+        ));
     }
 
     /// [`On::flag`], whose setback sends the player to `back` (where it was by default).
@@ -549,7 +752,7 @@ impl On<'_> {
         weight: f32,
         detail: &str,
         events: &mut Vec<HostEvent>,
-        back: Option<[f64; 3]>,
+        back: Option<([f64; 3], Option<MoveBoundary>)>,
     ) -> bool {
         let ticks = self.ticks;
         // Kicked or banned already, and leaving: what it still had queued (a lagging client's ticks)
@@ -564,11 +767,21 @@ impl On<'_> {
                 g.name.clone(),
             )
         });
+        if let Some(recorder) = ac.recorder.as_deref_mut() {
+            let conn = self.guests[i].conn;
+            recorder.flag(conn, check.name(), weight, v.vl, v.setback, v.kick, ticks);
+        }
         let ban_after = ac.config.actions(check).ban_after;
-        let (kicks, ban) = if v.kick {
-            ac.strike(uuid, check)
+        let (kicks, ban, cooldown) = if v.kick {
+            let (k, b) = ac.strike(uuid, check);
+            let wait = if b {
+                Duration::ZERO
+            } else {
+                ac.record_kick_cooldown(uuid, Instant::now())
+            };
+            (k, b, wait)
         } else {
-            (0, false)
+            (0, false, Duration::ZERO)
         };
         let warned;
         let action = if ban {
@@ -627,14 +840,53 @@ impl On<'_> {
             });
         } else if v.kick {
             let conn = self.guests[i].conn;
-            self.anticheat_kick(conn);
+            if cooldown.is_zero() {
+                self.anticheat_kick(conn);
+            } else {
+                let msg = format!(
+                    "Kicked by the server's anticheat. Try again in {}.",
+                    format_cooldown(cooldown)
+                );
+                self.kick(conn, text(&msg, "white"));
+            }
         } else if v.setback
             && !matches!(check, Check::Combat | Check::Ground)
             && self.guests[i].awaiting_teleport.is_none()
         {
-            // A combat setback drops the attack (`anticheat_attack`), a ground one the claim
-            // (`anticheat_ground`); the others send the player back.
-            self.resend_teleport(i, back);
+            if check == Check::Blatant
+                && let Some((back, boundary)) = back
+            {
+                // Only a boundary proved in the current movement scope can keep queued moves.
+                self.guests.update(i, |g| {
+                    let stationary = g.moves.is_empty()
+                        && g.position == back
+                        && boundary.is_some_and(|id| g.movement_boundary == Some((id, back)));
+                    let boundary =
+                        boundary.filter(|_| g.moves_origin.teleport == g.teleport_counter);
+                    let at_start = boundary.is_some_and(|id| g.moves_origin.boundary == Some(id))
+                        && g.moves.first().is_some_and(|m| m.from == back);
+                    // Replay agrees at the end of a client tick. Several reports can belong to
+                    // that tick, so take its last committed report, including any ground update.
+                    let keep = boundary
+                        .and_then(|id| g.moves.iter().rposition(|m| m.boundary == Some(id)))
+                        .filter(|&i| g.moves[i].to == back)
+                        .map_or(0, |i| i + 1);
+                    g.moves.truncate(keep);
+                    if let Some(last) = g.moves.last() {
+                        g.on_ground = last.on_ground;
+                        g.rests_on_ground = last.rests_on_ground;
+                        g.known_movement = last.delta();
+                    } else {
+                        g.on_ground = at_start && g.moves_from_ground || stationary && g.on_ground;
+                        g.rests_on_ground = at_start && g.moves_origin.rests_on_ground
+                            || stationary && g.rests_on_ground;
+                        g.known_movement = [0.0; 3];
+                    }
+                    g.movement_this_tick = false;
+                    g.client_is_floating = false;
+                });
+            }
+            self.resend_teleport(i, back.map(|(at, _)| at));
         }
         v.setback || v.kick
     }
@@ -683,11 +935,94 @@ pub fn watch(config: Config) -> Option<Box<dyn Watch>> {
 
 impl Watch for Anticheat {
     fn records(&self) -> bool {
-        self.config.runs(Check::Prediction)
+        self.config.runs(Check::Prediction) || self.config.runs(Check::Blatant)
     }
 
     fn tolerance(&self) -> f64 {
-        self.config.prediction.tolerance
+        if self.config.runs(Check::Prediction) {
+            self.config.prediction.tolerance
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn blatant_tolerance(&self) -> f64 {
+        if self.config.runs(Check::Blatant) {
+            self.config.blatant.speed
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn lenient_floating(&self) -> bool {
+        self.config.lenient_floating
+    }
+
+    fn admitted(&mut self, guest: &mut Guest, now: u64) {
+        self.admitted(guest, now);
+    }
+
+    fn keep_lag_credit(&mut self, guest: &Guest, now: u64) {
+        self.keep_lag_credit(guest, now);
+    }
+
+    fn replay_dropped(&mut self, conn: u32) {
+        if let Some(recorder) = self.recorder.as_deref_mut() {
+            recorder.replay_dropped(conn);
+        }
+    }
+
+    fn reject_cooldown(&mut self, hub: &mut Hub, conn: u32, uuid: u128) -> bool {
+        let Some(wait) = self.reconnect_wait(uuid, Instant::now()) else {
+            return false;
+        };
+        let msg = format!(
+            "Kicked by the server's anticheat. Try again in {}.",
+            format_cooldown(wait)
+        );
+        hub.kick(conn, text(&msg, "white"));
+        true
+    }
+
+    fn blatant_move(
+        &mut self,
+        hub: &mut Hub,
+        i: usize,
+        detail: &str,
+        events: &mut Vec<HostEvent>,
+    ) -> bool {
+        if !self.config.runs(Check::Blatant) {
+            return false;
+        }
+        let mut on = On(hub);
+        let handled = on.flag(self, i, Check::Blatant, 15.0, detail, events);
+        // A refused move weighs the most a gross tick does.
+        on.blatant_shadow(self, i, 1, 5.0);
+        handled
+    }
+
+    fn recorder(&mut self) -> Option<&mut Recorder> {
+        self.recorder.as_deref_mut()
+    }
+
+    fn recorder_ref(&self) -> Option<&Recorder> {
+        self.recorder.as_deref()
+    }
+
+    fn take_recorder(&mut self) -> Option<Box<Recorder>> {
+        self.recorder.take()
+    }
+
+    fn put_recorder(&mut self, recorder: Option<Box<Recorder>>) {
+        self.recorder = recorder;
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 
     fn tick(&mut self, hub: &mut Hub, tick_rate: f32) {
@@ -730,8 +1065,77 @@ impl Watch for Anticheat {
         conn: u32,
         over: &Over,
         agreed: [f64; 3],
+        blatant_boundary: Option<MoveBoundary>,
+        dimension: &str,
+        using: &str,
     ) -> Vec<HostEvent> {
-        On(hub).anticheat_prediction(self, conn, over, agreed)
+        On(hub).anticheat_prediction(self, conn, over, agreed, blatant_boundary, dimension, using)
+    }
+}
+
+fn format_cooldown(wait: Duration) -> String {
+    let secs = wait.as_secs().max(1);
+    if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Maximum size of `anticheat.log` before rotating to `anticheat.log.1` (50 MiB).
+const ANTICHEAT_LOG_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+fn rotated_log_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    std::path::PathBuf::from(name)
+}
+
+fn write_log_loop(
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    lines: std::sync::mpsc::Receiver<String>,
+    max_bytes: u64,
+) {
+    let mut written = file.metadata().map_or(0, |m| m.len());
+    let mut file = std::io::BufWriter::new(file);
+    let rotate_if_needed = |file: &mut std::io::BufWriter<std::fs::File>, written: &mut u64| {
+        if *written < max_bytes {
+            return;
+        }
+        let _ = file.flush();
+        let backup = rotated_log_path(&path);
+        let _ = std::fs::rename(&path, &backup);
+        if let Ok(fresh) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+        {
+            *file = std::io::BufWriter::new(fresh);
+            *written = 0;
+        }
+    };
+    while let Ok(entry) = lines.recv() {
+        rotate_if_needed(&mut file, &mut written);
+        let bytes = entry.as_bytes();
+        if file.write_all(bytes).is_ok() {
+            written = written.saturating_add(bytes.len() as u64);
+        }
+        for entry in lines.try_iter() {
+            rotate_if_needed(&mut file, &mut written);
+            let bytes = entry.as_bytes();
+            if file.write_all(bytes).is_ok() {
+                written = written.saturating_add(bytes.len() as u64);
+            }
+        }
+        let _ = file.flush();
     }
 }
 
@@ -739,14 +1143,24 @@ impl Watch for Anticheat {
 mod tests {
     use super::*;
 
+    /// No check bans by default (`ban_after = 0`), so the strikes tests give Ground a second-kick
+    /// ban to see the count reset when it bans.
+    fn ground_bans_at_two(strikes: &std::path::Path) -> Config {
+        let mut config = Config {
+            strikes: strikes.to_str().unwrap().to_owned(),
+            ..Config::default()
+        };
+        config.ground.ban_after = 2;
+        config
+    }
+    #[path = "../tests/fuzz.rs"]
+    mod fuzz;
+
     #[test]
     fn a_failed_strike_save_keeps_the_last_complete_history() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("strikes.json");
-        let config = Config {
-            strikes: path.to_str().unwrap().to_owned(),
-            ..Config::default()
-        };
+        let config = ground_bans_at_two(&path);
 
         let mut first = Anticheat::new(config.clone());
         assert_eq!(first.strike(1, Check::Ground), (1, false));
@@ -756,10 +1170,7 @@ mod tests {
         // and the existing path is left intact rather than overwritten.
         let unreadable_dir = dir.path().join("unreadable-strikes");
         std::fs::create_dir(&unreadable_dir).unwrap();
-        let mut unreadable = Anticheat::new(Config {
-            strikes: unreadable_dir.to_str().unwrap().to_owned(),
-            ..Config::default()
-        });
+        let mut unreadable = Anticheat::new(ground_bans_at_two(&unreadable_dir));
         assert_eq!(unreadable.strike(1, Check::Ground), (1, false));
         assert_eq!(unreadable.strike(1, Check::Ground), (2, true));
         assert!(unreadable_dir.is_dir());
@@ -767,10 +1178,7 @@ mod tests {
         // Invalid JSON also stays intact on disk while counts continue in memory.
         let corrupt = dir.path().join("corrupt.json");
         std::fs::write(&corrupt, b"{not json").unwrap();
-        let mut invalid = Anticheat::new(Config {
-            strikes: corrupt.to_str().unwrap().to_owned(),
-            ..Config::default()
-        });
+        let mut invalid = Anticheat::new(ground_bans_at_two(&corrupt));
         assert_eq!(invalid.strike(1, Check::Ground), (1, false));
         assert_eq!(invalid.strike(1, Check::Ground), (2, true));
         assert_eq!(std::fs::read(&corrupt).unwrap(), b"{not json");
@@ -784,10 +1192,7 @@ mod tests {
             std::fs::create_dir(&locked_dir).unwrap();
             let locked_path = locked_dir.join("strikes.json");
             std::fs::write(&locked_path, &before).unwrap();
-            let locked_config = Config {
-                strikes: locked_path.to_str().unwrap().to_owned(),
-                ..Config::default()
-            };
+            let locked_config = ground_bans_at_two(&locked_path);
             let mut restarted = Anticheat::new(locked_config.clone());
             std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             // Skip the read-only directory assertion only if the process bypasses mode bits (e.g. root).
@@ -813,10 +1218,7 @@ mod tests {
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
             let link = dir.path().join("link-strikes.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            let mut linked = Anticheat::new(Config {
-                strikes: link.to_str().unwrap().to_owned(),
-                ..Config::default()
-            });
+            let mut linked = Anticheat::new(ground_bans_at_two(&link));
             assert_eq!(linked.strike(1, Check::Ground), (2, true));
             assert!(
                 std::fs::symlink_metadata(&link)
@@ -927,6 +1329,83 @@ mod tests {
             "minecraft:happy_ghast",
             [0.0, 70.0, 0.0],
             [0.0, 80.0, 0.0]
+        ));
+    }
+
+    #[test]
+    fn anticheat_log_rotates_once_it_reaches_the_size_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anticheat.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(
+            "first-entry-over-cap
+"
+            .to_owned(),
+        )
+        .unwrap();
+        tx.send(
+            "second-entry-fresh
+"
+            .to_owned(),
+        )
+        .unwrap();
+        drop(tx);
+        write_log_loop(path.clone(), file, rx, 16);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "second-entry-fresh
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(rotated_log_path(&path)).unwrap(),
+            "first-entry-over-cap
+"
+        );
+    }
+
+    #[test]
+    fn escalating_kick_cooldown_blocks_repeat_kicks_and_resets_after_window() {
+        let mut ac = Anticheat::new(Config::default());
+        let t0 = Instant::now();
+        // 1st kick: no cooldown so an isolated lag kick is painless.
+        assert_eq!(ac.record_kick_cooldown(42, t0), Duration::ZERO);
+        assert!(ac.reconnect_wait(42, t0).is_none());
+        // 2nd, 3rd, 4th kicks within 30m escalate: 60s -> 300s -> 900s.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(ac.record_kick_cooldown(42, t1), Duration::from_secs(60));
+        assert!(
+            ac.reconnect_wait(42, t1 + Duration::from_secs(30))
+                .is_some()
+        );
+        assert!(
+            ac.reconnect_wait(42, t1 + Duration::from_secs(61))
+                .is_none()
+        );
+
+        let t2 = t1 + Duration::from_secs(70);
+        assert_eq!(ac.record_kick_cooldown(42, t2), Duration::from_secs(300));
+        let t3 = t2 + Duration::from_secs(310);
+        assert_eq!(ac.record_kick_cooldown(42, t3), Duration::from_secs(900));
+
+        // After 30m clean window, resets back to 1st kick (0s).
+        let t4 = t3 + KICK_COOLDOWN_WINDOW + Duration::from_secs(1);
+        assert_eq!(ac.record_kick_cooldown(42, t4), Duration::ZERO);
+    }
+
+    #[test]
+    fn moving_piston_near_player_excuses_ground_claim() {
+        assert!(near_moving_piston(
+            &[([10, 70, -5], ())],
+            [10.5, 71.8, -4.5]
+        ));
+        assert!(!near_moving_piston(
+            &[([10, 70, -5], ())],
+            [20.5, 71.8, -4.5]
         ));
     }
 }

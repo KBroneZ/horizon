@@ -7,14 +7,18 @@ use horizon_client::{Result, items::ItemStack};
 use horizon_core::geometry::Vec3;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc::Sender,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
 use winit::{event::MouseButton, keyboard::KeyCode};
 
 /// The control protocol's version (`docs/api/stability.md`): before 1.0 an
 /// addition makes the next patch and a breaking change the next line.
-const PROTOCOL: &str = "0.1.1";
+const PROTOCOL: &str = "0.1.2";
 
 /// The command groups the game serves, as `help` chains them: what `hello` reports as its features.
 const FEATURES: &[&str] = &[
@@ -54,6 +58,7 @@ const HELP: &[&str] = &[
     "fill X1 Y1 Z1 X2 Y2 Z2 BLOCK   set a box of loaded blocks",
     "resume                         leave the pause menu",
     "screenshot PATH                write the next frame as PNG",
+    "panorama PATH [--size N] [--format cube|equirect]  360-degree capture of the world (no HUD) over six frames, as PNG(s)",
     "export start|step|stop|status  capture offscreen on a fixed clock (horizon-ctl export --help)",
     "screenshot-sequence FRAMES STEP_MS PATH|cancel  a shader pack's first frames on a set clock (HORIZON_STILL), the last as PNG",
     "chat TEXT                      send a chat line or /command as if typed",
@@ -65,6 +70,7 @@ const HELP: &[&str] = &[
     "narration                      the narrator's status and the last messages it was asked to say",
     "bench SECONDS [raw]            reset stats, wait, then reply with the summary (raw: every frame time too)",
     "fly X1 Y1 Z1 X2 Y2 Z2 SECONDS [PITCH [raw]]  fly the camera along a line at constant speed, then reply with the frame summary (raw: every frame time too)",
+    "camera pose X Y Z YAW PITCH | camera off | camera status  draw the world from a view-only camera pose without moving the player",
     "open WORLD [SEED] [creative]   open or create a world from the title screen",
     "save                           save the world",
     "save-all                       save the world, rewriting every resident chunk",
@@ -75,6 +81,52 @@ const HELP: &[&str] = &[
     "credits [poem] [SCROLL]        roll the credits (with the end poem), or hold them SCROLL pixels in",
     "quit                           save and exit",
 ];
+
+/// A running `bench SECONDS [raw]` command.
+pub struct PendingBench {
+    deadline: Instant,
+    reply: Sender<String>,
+    raw: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// A view-only camera pose from the control socket (`camera pose`). The player, their input,
+/// movement packets and where chunks stream from stay unchanged; only the rendered view follows it.
+#[derive(Clone, Copy)]
+pub struct ControlCamera {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+fn parse_control_camera(words: &[&str]) -> Result<ControlCamera> {
+    if words.len() != 7 {
+        return Err("usage: camera pose X Y Z YAW PITCH".into());
+    }
+    let number = |i: usize| words[i].parse::<f64>();
+    let x = number(2)?;
+    let y = number(3)?;
+    let z = number(4)?;
+    let yaw = number(5)? as f32;
+    let pitch = number(6)? as f32;
+    if ![x, y, z].iter().all(|v| v.is_finite()) || !yaw.is_finite() || !pitch.is_finite() {
+        return Err("camera pose values must be finite".into());
+    }
+    Ok(ControlCamera {
+        position: Vec3::new(x, y, z),
+        yaw,
+        pitch: pitch.clamp(-90.0, 90.0),
+    })
+}
+
+fn control_camera_json(camera: Option<ControlCamera>) -> Value {
+    json!({
+        "active": camera.is_some(),
+        "position": camera.map(|c| [c.position.x, c.position.y, c.position.z]),
+        "yaw": camera.map(|c| c.yaw),
+        "pitch": camera.map(|c| c.pitch),
+    })
+}
 
 /// A straight camera path at constant speed, for repeatable benchmarks: the
 /// player is placed on it every frame, facing along it.
@@ -89,6 +141,7 @@ pub struct Flight {
     /// Reply with every frame time too (`fly ... PITCH raw`).
     raw: bool,
     reply: Sender<String>,
+    cancelled: Arc<AtomicBool>,
     /// The world's smoothed tick time each frame (the F3 server line): the
     /// server thread's when single player runs on one.
     tick_ms: Vec<f32>,
@@ -97,6 +150,14 @@ pub struct Flight {
 impl Game<'_> {
     /// Move the camera along the running flight; reply when it ends.
     pub(super) fn advance_flight(&mut self) {
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+            return;
+        }
         let tick_ms = self
             .integrated
             .as_ref()
@@ -216,20 +277,40 @@ impl Game<'_> {
     }
     fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
+        if let Some(r) = self.renderer.as_mut() {
+            r.reset_pass_times();
+        }
         if let Some(culler) = self.occlusion.asynchronous() {
             culler.reset_stats();
         }
     }
+    fn drop_cancelled_benchmarks(&mut self) {
+        if self
+            .pending_bench
+            .as_ref()
+            .is_some_and(|b| b.cancelled.load(Ordering::Relaxed))
+        {
+            self.pending_bench = None;
+        }
+        if self
+            .flight
+            .as_ref()
+            .is_some_and(|f| f.cancelled.load(Ordering::Relaxed))
+        {
+            self.flight = None;
+        }
+    }
     pub(super) fn poll_control(&mut self, event_loop: &dyn EventLoopCtl) {
-        if let Some((deadline, reply, raw)) = self.pending_bench.take() {
-            if Instant::now() >= deadline {
+        self.drop_cancelled_benchmarks();
+        if let Some(bench) = self.pending_bench.take() {
+            if Instant::now() >= bench.deadline {
                 let mut summary = self.summary_with_passes();
-                if raw {
+                if bench.raw {
                     self.add_raw_series(&mut summary);
                 }
-                let _ = reply.send(summary.to_string());
+                let _ = bench.reply.send(summary.to_string());
             } else {
-                self.pending_bench = Some((deadline, reply, raw));
+                self.pending_bench = Some(bench);
             }
         }
         // Without frames too: a screenshot no frame takes fails rather than waiting for good.
@@ -285,7 +366,12 @@ impl Game<'_> {
     }
 
     fn answer(&mut self, request: horizon_client::control::Request, event_loop: &dyn EventLoopCtl) {
-        let reply = match self.control_command(&request.line, &request.reply, event_loop) {
+        let reply = match self.control_command_with_cancel(
+            &request.line,
+            &request.reply,
+            &request.cancelled,
+            event_loop,
+        ) {
             Ok(Some(value)) => value,
             // Deferred: the command keeps its own reply channel.
             Ok(None) => return,
@@ -380,6 +466,17 @@ impl Game<'_> {
         reply: &Sender<String>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.control_command_with_cancel(line, reply, &cancelled, event_loop)
+    }
+
+    fn control_command_with_cancel(
+        &mut self,
+        line: &str,
+        reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
+        event_loop: &dyn EventLoopCtl,
+    ) -> Result<Option<Value>> {
         // A tap's or an up's release must run even when a dialog, the sign
         // editor or a screen consumes the key, there is no world, or a
         // command handler returns an error: a lost release keeps Shift down.
@@ -390,7 +487,7 @@ impl Game<'_> {
             Some("key" | "mouse" | "type")
         );
         let result = self.with_user_input(input, |game| {
-            game.control_command_inner(line, reply, event_loop)
+            game.control_command_inner(line, reply, cancelled, event_loop)
         });
         self.settle_title_mode();
         // After handling, as the window's: the mods' mappings and `input_key` hear the key.
@@ -416,6 +513,7 @@ impl Game<'_> {
         &mut self,
         line: &str,
         reply: &Sender<String>,
+        cancelled: &Arc<AtomicBool>,
         event_loop: &dyn EventLoopCtl,
     ) -> Result<Option<Value>> {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -530,7 +628,7 @@ impl Game<'_> {
                 .chain(super::repro::HELP)
                 .chain(super::studio::HELP)
                 .collect::<Vec<_>>() }))),
-            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words),
+            "setblock" | "fill" | "particle" | "signedit" => self.render_command(&words, reply),
             "benchmark-fixture"
                 if matches!(
                     self.options.benchmark.as_deref(),
@@ -565,7 +663,7 @@ impl Game<'_> {
                                 .unwrap_or(0)
                         };
                         let before = made(self);
-                        let _ = self.render_command(&words[1..])?;
+                        let _ = self.render_command(&words[1..], reply)?;
                         Ok(Some(json!({ "queued": made(self) - before })))
                     }
                     _ => {
@@ -1136,6 +1234,7 @@ impl Game<'_> {
                     let n = (count - given).min(max);
                     let rest = self
                         .add_stack_to_inventory(ItemStack {
+                            stack_id: horizon_core::provenance::StackId::NONE,
                             item: item.as_str().into(),
                             count: n,
                             damage: 0,
@@ -1252,6 +1351,11 @@ impl Game<'_> {
                     reply,
                     Instant::now(),
                 )?;
+                Ok(None)
+            }
+            "panorama" => {
+                let args = line.trim_start().strip_prefix("panorama").unwrap_or("");
+                self.panorama_command(args, reply)?;
                 Ok(None)
             }
             "chat" => {
@@ -1377,19 +1481,36 @@ impl Game<'_> {
                 if !(seconds.is_finite() && (0.0..=86_400.0).contains(&seconds)) {
                     return Err("bench takes 0 to 86400 seconds".into());
                 }
-                if self.pending_bench.is_some() {
+                self.drop_cancelled_benchmarks();
+                if self.pending_bench.is_some() || self.flight.is_some() {
                     return Err("a benchmark is already running".into());
                 }
                 self.reset_frame_stats();
-                self.pending_bench = Some((
-                    Instant::now() + Duration::from_secs_f64(seconds),
-                    reply.clone(),
-                    words[2..].contains(&"raw"),
-                ));
+                self.pending_bench = Some(PendingBench {
+                    deadline: Instant::now() + Duration::from_secs_f64(seconds),
+                    reply: reply.clone(),
+                    raw: words[2..].contains(&"raw"),
+                    cancelled: cancelled.clone(),
+                });
                 Ok(None)
             }
+            "camera" => match words.get(1).copied() {
+                Some("pose") => {
+                    self.control_camera = Some(parse_control_camera(&words)?);
+                    ok()
+                }
+                Some("off") if words.len() == 2 => {
+                    self.control_camera = None;
+                    ok()
+                }
+                Some("status") if words.len() == 2 => {
+                    Ok(Some(control_camera_json(self.control_camera)))
+                }
+                _ => Err("usage: camera pose X Y Z YAW PITCH | camera off | camera status".into()),
+            },
             "fly" => {
                 self.require_world()?;
+                self.drop_cancelled_benchmarks();
                 if self.flight.is_some() || self.pending_bench.is_some() {
                     return Err("a benchmark is already running".into());
                 }
@@ -1405,6 +1526,7 @@ impl Game<'_> {
                     seconds: n(7)?.max(0.1),
                     raw: words.get(9) == Some(&"raw"),
                     reply: reply.clone(),
+                    cancelled: cancelled.clone(),
                     tick_ms: Vec::new(),
                 });
                 Ok(None)
@@ -1517,7 +1639,9 @@ impl Game<'_> {
     fn control_save(&mut self, all: bool) -> Result<()> {
         if all {
             let keys: Vec<_> = self.world.chunks.keys().copied().collect();
-            self.world.modified.extend(keys);
+            for key in keys {
+                self.world.mark_dirty(key);
+            }
         }
         self.save_game()
     }
@@ -1587,6 +1711,7 @@ impl Game<'_> {
             Screen::ServerLinks => "server-links",
             Screen::ConfirmLink => "confirm-link",
             Screen::DialogWarning => "dialog-warning",
+            Screen::DemoIntro => "demo-intro",
             Screen::CommandBlock => "command-block",
             Screen::BlockEditor => "block-editor",
             Screen::Win => "win",
@@ -2147,6 +2272,85 @@ mod tests {
         );
         assert_eq!(gpu_pass_switches(None, (true, true)).unwrap(), (true, true));
         assert!(gpu_pass_switches(Some("nope"), (false, false)).is_err());
+    }
+
+    #[test]
+    fn camera_pose_parses_finite_values_and_clamps_pitch() {
+        let camera =
+            parse_control_camera(&["camera", "pose", "10.5", "64", "-2.25", "123", "-135"])
+                .unwrap();
+        assert_eq!(camera.position, Vec3::new(10.5, 64.0, -2.25));
+        assert_eq!(camera.yaw, 123.0);
+        assert_eq!(camera.pitch, -90.0);
+    }
+
+    #[test]
+    fn camera_pose_rejects_non_finite_values() {
+        for value in ["NaN", "inf", "-inf"] {
+            assert!(
+                parse_control_camera(&["camera", "pose", value, "64", "0", "0", "0",]).is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            parse_control_camera(&["camera", "pose", "0", "64", "0", "0"]).is_err(),
+            "a missing pitch is an error"
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn camera_commands_pose_status_and_turn_off_the_control_camera() {
+        struct NoLoop;
+        impl EventLoopCtl for NoLoop {
+            fn exit(&self) {}
+            fn set_control_flow(&self, _: winit::event_loop::ControlFlow) {}
+        }
+
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let (reply, _) = std::sync::mpsc::channel();
+            let status = game
+                .control_command("camera status", &reply, &NoLoop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["active"], false);
+            assert!(status["position"].is_null());
+            assert!(status["yaw"].is_null());
+            assert!(status["pitch"].is_null());
+
+            let response = game
+                .control_command("camera pose 12 70 -8 42 -12", &reply, &NoLoop)
+                .unwrap();
+            assert_eq!(response, Some(json!({ "ok": true })));
+            let camera = game.control_camera.unwrap();
+            assert_eq!(camera.position, Vec3::new(12.0, 70.0, -8.0));
+            assert_eq!(camera.yaw, 42.0);
+            assert_eq!(camera.pitch, -12.0);
+
+            let error = game
+                .control_command("camera pose NaN 70 -8 42 -12", &reply, &NoLoop)
+                .unwrap_err();
+            assert!(error.to_string().contains("finite"), "{error}");
+            let after = game.control_camera.unwrap();
+            assert_eq!(
+                (after.position, after.yaw, after.pitch),
+                (camera.position, camera.yaw, camera.pitch),
+                "a rejected pose leaves the active camera unchanged"
+            );
+
+            let status = game
+                .control_command("camera status", &reply, &NoLoop)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status["active"], true);
+            assert_eq!(status["position"], json!([12.0, 70.0, -8.0]));
+            assert_eq!(status["yaw"], json!(42.0));
+            assert_eq!(status["pitch"], json!(-12.0));
+
+            let response = game.control_command("camera off", &reply, &NoLoop).unwrap();
+            assert_eq!(response, Some(json!({ "ok": true })));
+            assert!(game.control_camera.is_none());
+        });
     }
 
     #[test]

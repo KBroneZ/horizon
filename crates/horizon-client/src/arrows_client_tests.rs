@@ -51,15 +51,24 @@ fn shape_tag(shape: &VoxelShape) -> Tag {
 }
 
 const TNT: u32 = 20;
+#[derive(Clone, Copy)]
 struct Rules<'o> {
     mob_griefing: bool,
     owners: &'o dyn OwnerLookup,
     server: bool,
+    border: Option<[f64; 4]>,
+    /// The boxes a server tick is handed.
+    targets: &'o [(crate::mobs::Who, Aabb)],
+    /// Hand them only on the ticks that read them ([`reads_targets`]).
+    skip_unread: bool,
 }
 const CLIENT: Rules<'static> = Rules {
     mob_griefing: true,
     owners: &(),
     server: false,
+    border: None,
+    targets: &[],
+    skip_unread: false,
 };
 fn run(cells: &[([i32; 3], u32)], ticks: usize, shared_fire: bool) -> Vec<Projectile> {
     run_with(cells, ticks, shared_fire, |_| {})
@@ -171,6 +180,7 @@ fn run_in(
         tnt_explodes: true,
         owners: rules.owners,
         can_harm_player: &(),
+        border: rules.border,
     };
     let mut p = Projectile::new(
         ProjectileKind::Arrow {
@@ -189,7 +199,12 @@ fn run_in(
     for _ in 0..ticks {
         p.arrow.as_mut().unwrap().events.clear();
         if rules.server {
-            tick(&mut p, &scene, &[]);
+            let targets = if rules.skip_unread && !reads_targets(&p) {
+                &[]
+            } else {
+                rules.targets
+            };
+            tick(&mut p, &scene, targets);
         } else {
             tick_client(&mut p, &scene);
         }
@@ -222,6 +237,59 @@ fn first_water_tick_moves_before_water_inertia_and_keeps_synced_flames() {
     }
 }
 
+/// `Entity.baseTick` sets the shared on-fire flag from the remaining fire
+/// ticks on every flying tick, and `AbstractArrow.tick`'s stuck branch does
+/// the same after its block effects (with no countdown there). A client
+/// never writes the flag: it rides the server's packets.
+#[test]
+fn a_server_arrow_syncs_its_fire_flag_in_flight_and_stuck() {
+    let rules = Rules {
+        mob_griefing: true,
+        owners: &(),
+        server: true,
+        border: None,
+        targets: &[],
+        skip_unread: false,
+    };
+    // Flying: 2 ticks of fire count down and sync, then the flag goes off
+    // with them, whatever it was loaded as.
+    let steps = run_in(&[], 3, true, rules, |p| {
+        let a = p.arrow.as_mut().unwrap();
+        a.fire_ticks = 2;
+        a.synced_fire = true;
+    });
+    let fires: Vec<(i32, bool)> = steps
+        .iter()
+        .map(|p| {
+            let a = p.arrow.as_ref().unwrap();
+            (a.fire_ticks, a.synced_fire)
+        })
+        .collect();
+    assert_eq!(fires, [(1, true), (0, false), (0, false)]);
+
+    // Stuck: no countdown, but the flag follows the remaining ticks.
+    let stuck = |p: &mut Projectile| {
+        let a = p.arrow.as_mut().unwrap();
+        a.in_ground = true;
+        a.last_state = Some(BlockStateId(0));
+        a.fire_ticks = 5;
+        a.synced_fire = false;
+    };
+    let steps = run_in(&[], 2, false, rules, stuck);
+    for p in &steps {
+        let a = p.arrow.as_ref().unwrap();
+        assert_eq!(
+            (a.fire_ticks, a.synced_fire),
+            (5, true),
+            "stuck arrows do not count down"
+        );
+    }
+    // On a client the stuck branch leaves the synced flag to the packets.
+    let steps = run_with(&[], 1, false, stuck);
+    let a = steps[0].arrow.as_ref().unwrap();
+    assert_eq!((a.fire_ticks, a.synced_fire), (5, false));
+}
+
 struct ArmorStand;
 impl OwnerLookup for ArmorStand {
     fn non_player_entity(&self, uuid: [i32; 4]) -> bool {
@@ -233,6 +301,9 @@ fn primes_tnt(owner_uuid: Option<[i32; 4]>, mob_griefing: bool) -> bool {
         mob_griefing,
         owners: &ArmorStand,
         server: true,
+        border: None,
+        targets: &[],
+        skip_unread: false,
     };
     let steps = run_in(&[([1, 18, 0], TNT)], 2, false, rules, |p| {
         p.owner_uuid = owner_uuid;
@@ -494,5 +565,100 @@ fn a_client_arrow_hitting_stone_or_entering_water_plays_no_sound_itself() {
             !events.iter().any(|e| matches!(e, ArrowEvent::Sound { .. })),
             "{events:?}"
         );
+    }
+}
+
+/// `AbstractArrow.tick`'s `clipIncludingBorder`, then `hitTargetOrDeflectSelf`'s
+/// border branch: an arrow shot east at a border whose east edge is x = 1
+/// stops on it and comes back at a tenth of its speed, unstuck and silent.
+/// A client's `deflect` turns nothing, so its copy only stops there.
+#[test]
+fn an_arrow_bounces_back_off_the_world_border() {
+    let border = Some([-4.5, -4.5, 1.0, 5.5]);
+    let at_border = 1.0 - f64::from(1.0e-5_f32);
+    let server = Rules {
+        mob_griefing: true,
+        owners: &(),
+        server: true,
+        border,
+        targets: &[],
+        skip_unread: false,
+    };
+    let steps = run_in(&[], 1, false, server, |_| {});
+    let p = &steps[0];
+    let st = p.arrow.as_ref().unwrap();
+    assert_eq!(p.position, Vec3::new(at_border, 18.7, 0.5));
+    // (1, 0.2, 0) * -0.1, then the air drag and gravity.
+    let drag = f64::from(0.99_f32);
+    assert_eq!(p.velocity.x, -0.1 * drag);
+    assert_eq!(p.velocity.y, 0.2 * -0.1 * drag - 0.05);
+    assert!(!st.in_ground && !st.removed);
+    assert!(p.needs_sync);
+    assert!(
+        !st.events
+            .iter()
+            .any(|e| matches!(e, ArrowEvent::Sound { .. }))
+    );
+
+    let client = Rules {
+        server: false,
+        ..server
+    };
+    let p = &run_in(&[], 1, false, client, |_| {})[0];
+    assert_eq!(p.position, Vec3::new(at_border, 18.7, 0.5));
+    assert!(p.velocity.x > 0.0);
+}
+
+/// A stuck arrow's tick reads no box (`reads_targets` is false): handed none on those ticks, an arrow stuck in
+/// stone and one that falls once its block is gone onto a box below tick exactly as when handed every box.
+#[test]
+fn a_stuck_arrow_reads_no_target_box() {
+    use crate::mobs::Who;
+    let below = Aabb::new(Vec3::new(0.2, 16.0, 0.2), Vec3::new(0.8, 17.8, 0.8));
+    let around = Aabb::new(Vec3::new(-1.0, 17.0, -1.0), Vec3::new(4.0, 21.0, 2.0));
+    let targets = [(Who::Mob(5), below), (Who::Mob(6), around)];
+    // One random and UUID for every run (a new projectile draws its own).
+    let template = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+    let same = |p: &mut Projectile| {
+        p.random = template.random.clone();
+        p.uuid = template.uuid;
+    };
+    let falls = |p: &mut Projectile| {
+        same(p);
+        p.position = Vec3::new(0.5, 19.5, 0.5);
+        p.velocity = Vec3::ZERO;
+        let st = p.arrow.as_mut().unwrap();
+        st.in_ground = true;
+        st.last_state = Some(BlockStateId(1));
+    };
+    let sticks = |p: &mut Projectile| {
+        same(p);
+        p.owner = Some(Who::Mob(6));
+    };
+    let wall = [([2, 18, 0], 1), ([2, 19, 0], 1)];
+    for (cells, setup) in [
+        (&[][..], &falls as &dyn Fn(&mut Projectile)),
+        (&wall[..], &sticks),
+    ] {
+        let rules = |targets, skip_unread| Rules {
+            mob_griefing: true,
+            owners: &(),
+            server: true,
+            border: None,
+            targets,
+            skip_unread,
+        };
+        let every = run_in(cells, 40, false, rules(&targets, false), setup);
+        let read = run_in(cells, 40, false, rules(&targets, true), setup);
+        let none = run_in(cells, 40, false, rules(&[], false), setup);
+        assert_eq!(every, read);
+        if cells.is_empty() {
+            assert_ne!(every, none, "the falling arrow meets a box");
+        } else {
+            assert!(
+                every.iter().filter(|p| p.stuck).count() > 20,
+                "the arrow sticks in the wall"
+            );
+        }
     }
 }
