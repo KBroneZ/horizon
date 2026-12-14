@@ -3,7 +3,7 @@
 //! `back_text` NBT layout.
 pub use crate::chunk::block_entity::{SavedLine, SignData, SignText};
 use crate::{scoreboard, text::Text};
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 /// `getBooleanOr(key, false)` and `Codec.BOOL`: any numeric tag's nonzero byte.
 fn nbt_flag(tag: &Tag, key: &str) -> bool {
@@ -41,6 +41,7 @@ impl Default for SignText {
             glowing: false,
             click: Default::default(),
             saved: Default::default(),
+            filtered: Default::default(),
         }
     }
 }
@@ -83,13 +84,26 @@ impl SignText {
     pub fn is_empty(&self) -> bool {
         self.lines.iter().all(String::is_empty)
     }
-    /// `SignText.hasEditableText`: every line's contents is plain text, so the
-    /// editor can rewrite it without losing anything. A style does not count
-    /// (a red literal is still plain), a `translatable`, `score` or other
-    /// contents does. (Horizon keeps no filtered text, so
-    /// `Player.isTextFilteringEnabled` never selects that copy.)
-    pub fn has_editable_text(&self) -> bool {
-        (0..self.lines.len()).all(|i| plain_contents(&self.message(i)))
+    /// `SignText.hasEditableText(shouldFilter)`: every line of the copy the
+    /// filtering player would see has plain-text contents, so the editor can
+    /// rewrite it without losing anything. A style does not count (a red
+    /// literal is still plain), a `translatable`, `score` or other contents
+    /// does. With no filtered copy loaded the two copies are one.
+    pub fn has_editable_text(&self, should_filter: bool) -> bool {
+        (0..self.lines.len()).all(|i| plain_contents(&self.selected_message(i, should_filter)))
+    }
+    /// The component a line is saved as in the copy `should_filter` selects:
+    /// its filtered copy where one was loaded, else its message.
+    pub fn selected_message(&self, i: usize, should_filter: bool) -> Tag {
+        if should_filter && let Some(filtered) = &self.filtered[i] {
+            return filtered.component.clone();
+        }
+        self.message(i)
+    }
+    /// Whether a loaded filtered copy differs from the messages, so the
+    /// side saves one (`filteredMessagesForSerialization`).
+    fn has_filtered_copy(&self) -> bool {
+        (0..self.lines.len()).any(|i| self.selected_message(i, true) != self.message(i))
     }
     /// `DyeColor.getTextColor` of this side.
     pub fn text_color(&self) -> u32 {
@@ -115,7 +129,7 @@ impl SignText {
     }
     /// The component a line is saved as (`SignText.CODEC`): the one it was
     /// read as while its text is unchanged. A line edited since is a literal in
-    /// the old line's root style, as `SignBlockEntity.setMessages` makes it
+    /// the old line's root style, as `SignBlockEntity.updateMessages` makes it
     /// (the style keeps its colour and click event, the siblings go).
     pub fn message(&self, i: usize) -> Tag {
         let line = &self.lines[i];
@@ -141,7 +155,7 @@ impl SignText {
         // Signs are drawn every frame: a line read as plain text (most of them) skips the
         // NBT -> JSON -> component round trip. Its click event does not change the drawing.
         if self.saved[i].is_none() {
-            return Text::literal(self.lines[i].as_str());
+            return Text::untrusted(self.lines[i].as_str());
         }
         scoreboard::comp_text(&scoreboard::tag_to_json(&self.message(i)))
     }
@@ -164,8 +178,8 @@ impl SignData {
         if self.hanging { 9.0 } else { 10.0 }
     }
     /// `SignBlockEntity.canExecuteClickCommands`: a waxed sign whose side
-    /// has a `run_command` click event. (Horizon keeps no filtered text, so
-    /// `Player.isTextFilteringEnabled` never selects it.)
+    /// has a `run_command` click event. (The filtered copy keeps the raw
+    /// copy's styles, so its click events read the same either way.)
     pub fn can_execute_click_commands(&self, front: bool) -> bool {
         let side = if front { &self.front } else { &self.back };
         self.waxed && side.has_any_click_commands()
@@ -173,17 +187,28 @@ impl SignData {
     /// NBT entries after the common block-entity header.
     pub fn encode(&self) -> Vec<(&'static str, Tag)> {
         let side = |t: &SignText| {
-            Tag::compound([
-                (
-                    "messages",
-                    Tag::List((0..t.lines.len()).map(|i| t.message(i)).collect()),
-                ),
-                (
-                    "color",
-                    Tag::String(DYE_TEXT[usize::from(t.color.min(15))].0.into()),
-                ),
-                ("has_glowing_text", Tag::Byte(i8::from(t.glowing))),
-            ])
+            let mut entries = vec![(
+                "messages",
+                Tag::List((0..t.lines.len()).map(|i| t.message(i)).collect()),
+            )];
+            // `filteredMessagesForSerialization`: only a copy that differs
+            // from the messages is written.
+            if t.has_filtered_copy() {
+                entries.push((
+                    "filtered_messages",
+                    Tag::List(
+                        (0..t.lines.len())
+                            .map(|i| t.selected_message(i, true))
+                            .collect(),
+                    ),
+                ));
+            }
+            entries.push((
+                "color",
+                Tag::String(DYE_TEXT[usize::from(t.color.min(15))].0.into()),
+            ));
+            entries.push(("has_glowing_text", Tag::Byte(i8::from(t.glowing))));
+            Tag::compound(entries)
         };
         let mut out = Vec::new();
         if self.allow_op_features {
@@ -213,6 +238,16 @@ impl SignData {
                         text: out.lines[i].clone(),
                         component: m.clone(),
                     });
+                }
+                // The filtered copy, kept whole (styled or plain) so it
+                // round-trips exactly; absent means it is the messages.
+                if let Some(Tag::List(filtered)) = t.get("filtered_messages") {
+                    for (i, m) in filtered.iter().take(4).enumerate() {
+                        out.filtered[i] = Some(SavedLine {
+                            text: component_text(m),
+                            component: m.clone(),
+                        });
+                    }
                 }
             }
             if let Some(Tag::String(c)) = t.get("color") {
@@ -435,8 +470,8 @@ mod tests {
     fn run_colors(text: &SignText, line: usize) -> Vec<(String, Option<u32>)> {
         text.line_text(line)
             .spans
-            .into_iter()
-            .map(|s| (s.text, s.style.color))
+            .iter()
+            .map(|s| (s.text.clone(), s.style.color))
             .collect()
     }
     #[test]
@@ -494,7 +529,7 @@ mod tests {
     fn an_edited_line_keeps_only_the_old_lines_style() {
         let mut data = SignData::default();
         data.decode(&styled_sign());
-        // `SignBlockEntity.setMessages`: a new literal with the old line's style.
+        // `SignBlockEntity.updateMessages`: a new literal with the old line's style.
         data.front.lines[1] = "Full".into();
         let encoded = Tag::compound(data.encode());
         assert_eq!(
@@ -534,6 +569,68 @@ mod tests {
         let encoded = Tag::compound(data.encode());
         assert_eq!(front_messages(&encoded)[0], front_messages(&tag)[0]);
     }
+    /// A loaded `filtered_messages` copy differing from the messages
+    /// round-trips (and is absent from the save when it does not differ);
+    /// `hasEditableText` reads the copy the filtering player would see.
+    #[test]
+    fn a_filtered_copy_round_trips_and_gates_editing() {
+        let side = |filtered: Vec<Tag>| {
+            Tag::compound([
+                (
+                    "messages",
+                    Tag::List(vec![
+                        Tag::String("raw".into()),
+                        Tag::compound([("translate", Tag::String("x".into()))]),
+                        Tag::String("".into()),
+                        Tag::String("".into()),
+                    ]),
+                ),
+                ("filtered_messages", Tag::List(filtered)),
+            ])
+        };
+        let tag = Tag::compound([(
+            "front_text",
+            side(vec![
+                Tag::String("***".into()),
+                Tag::String("plain".into()),
+                Tag::String("".into()),
+                Tag::String("".into()),
+            ]),
+        )]);
+        let mut data = SignData::default();
+        data.decode(&tag);
+        // The filtering player sees plain lines only: editable. The raw
+        // copy's translated line is not a plain contents: not editable.
+        assert!(data.front.has_editable_text(true));
+        assert!(!data.front.has_editable_text(false));
+        let encoded = Tag::compound(data.encode());
+        let front = encoded.get("front_text").unwrap();
+        assert_eq!(
+            front.get("filtered_messages"),
+            tag.get("front_text")
+                .and_then(|t| t.get("filtered_messages"))
+        );
+
+        // A filtered copy equal to the messages is not written back.
+        let equal = Tag::compound([(
+            "front_text",
+            side(vec![
+                Tag::String("raw".into()),
+                Tag::compound([("translate", Tag::String("x".into()))]),
+                Tag::String("".into()),
+                Tag::String("".into()),
+            ]),
+        )]);
+        let mut data = SignData::default();
+        data.decode(&equal);
+        let encoded = Tag::compound(data.encode());
+        assert!(
+            encoded
+                .get("front_text")
+                .and_then(|t| t.get("filtered_messages"))
+                .is_none()
+        );
+    }
     #[test]
     fn a_mods_sign_like_name_does_not_make_it_a_sign() {
         assert_eq!(sign_kind("ruby:road_sign"), None);
@@ -553,6 +650,14 @@ mod tests {
         assert_eq!(
             editor_sprite("hanging_signs", "ruby:elm"),
             "ruby:gui/hanging_signs/elm"
+        );
+        assert_eq!(
+            editor_sprite("signs", "farmersdelight:canvas"),
+            "farmersdelight:gui/signs/canvas"
+        );
+        assert_eq!(
+            editor_sprite("hanging_signs", "farmersdelight:canvas"),
+            "farmersdelight:gui/hanging_signs/canvas"
         );
         assert_eq!(SignText::default().dark_color(), 0);
         let red = SignText {

@@ -14,11 +14,15 @@
 //!
 //! The platform registries (docs/layers.md, "Platform registries") have the same shape:
 //! [`settings`] for the settings each crate keeps in its own lines, [`pages`] for its settings
-//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text.
+//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text,
+//! [`input`] for the factory of the game's input source.
 #![forbid(unsafe_code)]
 
+pub mod actions;
 pub mod hud;
+pub mod input;
 pub mod lang;
+pub mod mod_links;
 pub mod pages;
 pub mod perf;
 pub mod players;
@@ -127,6 +131,21 @@ pub trait Hooks: Sync {
     /// Cancel, and connects again when it is due. Every hook hears the end; the first plan wins.
     fn ended(&self, _end: &Ended<'_>) -> Option<Reconnect> {
         None
+    }
+
+    /// Whether the player whose turn it is sees their own name over their head in third person,
+    /// as other players see it (Horizon's own name tag). Asked each frame name tags are drawn;
+    /// the engine shows it when any hook says so, and still never in first person, asleep, as a
+    /// spectator or while invisible.
+    fn own_name_tag(&self) -> bool {
+        false
+    }
+
+    /// Whether this window's own worlds (single-player and hosted LAN) offer `/pregen`, with its
+    /// cheat and permission checks (Horizon's chunk pregeneration). Asked when such a world opens
+    /// and after the player changes a setting; `--pregen` offers it for the whole run anyway.
+    fn pregen_command(&self) -> bool {
+        false
     }
 }
 
@@ -259,6 +278,8 @@ pub enum Dimension {
     Overworld,
     Nether,
     End,
+    /// A custom dimension, with no private identifier published.
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +357,7 @@ pub mod engine {
     /// registration ends.
     pub fn seal() {
         all();
+        crate::actions::all();
         crate::settings::all();
         crate::pages::engine::all();
         crate::hud::engine::all();
@@ -494,6 +516,16 @@ pub mod engine {
         }
         plan
     }
+
+    /// [`Hooks::own_name_tag`]: whether any hook says so.
+    pub fn own_name_tag() -> bool {
+        all().iter().any(|hooks| hooks.own_name_tag())
+    }
+
+    /// [`Hooks::pregen_command`]: whether any hook says so.
+    pub fn pregen_command() -> bool {
+        all().iter().any(|hooks| hooks.pregen_command())
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +547,9 @@ mod tests {
         }
         fn published(&self, open: bool) {
             self.0.lock().unwrap().push(format!("published {open}"));
+        }
+        fn shutdown(&self) {
+            self.0.lock().unwrap().push("shutdown".into());
         }
         fn activity(&self, now: Activity) {
             self.0.lock().unwrap().push(format!("{now:?}"));
@@ -789,6 +824,7 @@ mod tests {
                 "Menus",
                 "World { play: Singleplayer, dimension: Nether, mode: Creative }",
                 "ended lost",
+                "shutdown",
                 "frame 4"
             ]
         );

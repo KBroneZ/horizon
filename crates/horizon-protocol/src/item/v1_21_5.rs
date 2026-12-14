@@ -12,6 +12,11 @@ pub(super) fn read(kind: i32, r: &mut Reader) -> Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
+    if kind == component::BLOCKS_ATTACKS
+        && matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.blocks_attacks_bypass_is_tag)
+    {
+        return super::skip::blocks_attacks_bypass(bytes, false).ok();
+    }
     if matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_6) {
         rewrite(kind, &mut Reader::new(bytes), false).ok().flatten()
     } else {
@@ -22,7 +27,7 @@ pub(super) fn write(kind: i32, bytes: &[u8]) -> Option<Vec<u8>> {
 fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
     let mut w = Writer::new();
     match kind {
-        16 => {
+        component::ATTRIBUTE_MODIFIERS => {
             let n = r.count(65536)?;
             w.varint(n as i32);
             for _ in 0..n {
@@ -69,14 +74,16 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
                     w.varint(0);
                     w.string(&r.string(32767)?);
                 } else {
-                    let count = usize::try_from(n - 1)
+                    let count = usize::try_from(n.wrapping_sub(1))
                         .map_err(|_| Error::new("negative holder set size"))?;
                     if count > r.remaining() {
                         return Err(Error::new("holder set past the end"));
                     }
-                    let entities = (0..count)
-                        .map(|_| r.varint().map(ids::entity_type))
-                        .collect::<Result<Vec<_>>>()?;
+                    let mut entities = Vec::with_capacity(r.initial_capacity(count));
+                    for _ in 0..count {
+                        Reader::grow_charged(&mut entities, count);
+                        entities.push(ids::entity_type(r.varint()?));
+                    }
                     let entities: Vec<_> = entities.into_iter().filter(|id| *id >= 0).collect();
                     w.varint(entities.len() as i32 + 1);
                     for entity in entities {
@@ -102,12 +109,23 @@ fn rewrite(kind: i32, r: &mut Reader, up: bool) -> Result<Option<Vec<u8>>> {
                 w.varint(1448); // Pinned item.shears.snip (1447) as a sound holder.
             } else {
                 r.bool()?;
-                sound(r, &mut Writer::new())?;
+                skip_sound(r)?;
             }
         }
         _ => return Ok(None),
     }
     Ok(Some(w.data))
+}
+
+/// A sound holder that isn't written on: read past, whatever the other side has.
+fn skip_sound(r: &mut Reader) -> Result<()> {
+    if r.varint()? == 0 {
+        r.string(32767)?;
+        if r.bool()? {
+            r.f32()?;
+        }
+    }
+    Ok(())
 }
 
 fn sound(r: &mut Reader, w: &mut Writer) -> Result<()> {
@@ -121,7 +139,13 @@ fn sound(r: &mut Reader, w: &mut Writer) -> Result<()> {
             w.f32(r.f32()?);
         }
     } else {
-        w.varint(ids::sound_event(holder - 1) + 1);
+        // 0 would say a direct sound follows: an event the other side lacks is refused instead.
+        let id = holder
+            .checked_sub(1)
+            .map(ids::sound_event)
+            .filter(|id| *id >= 0)
+            .ok_or_else(|| Error::new("equip sound absent from the other side's registry"))?;
+        w.varint(id + 1);
     }
     Ok(())
 }
@@ -131,11 +155,67 @@ mod tests {
     use super::*;
     use crate::adapter::{ServerVersion, ids::Way};
 
+    #[test]
+    fn an_equip_sound_the_other_side_lacks_is_refused_not_written_as_direct() {
+        let _down = ids::renumbering(ServerVersion::V1_21_5.ids().unwrap(), Way::Down);
+        let missing = (0..4000).find(|&id| ids::sound_event(id) < 0).unwrap();
+        let mut w = Writer::new();
+        w.varint(missing + 1);
+        let mut out = Writer::new();
+        assert!(sound(&mut Reader::new(&w.data), &mut out).is_err());
+        // A sound it has is written in its id.
+        let known = (0..4000).find(|&id| ids::sound_event(id) >= 0).unwrap();
+        let mut w = Writer::new();
+        w.varint(known + 1);
+        let mut out = Writer::new();
+        sound(&mut Reader::new(&w.data), &mut out).unwrap();
+        assert_eq!(
+            Reader::new(&out.data).varint().unwrap(),
+            ids::sound_event(known) + 1
+        );
+    }
+
     fn bytes(hex: &str) -> Vec<u8> {
         (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn a_shield_bypass_is_a_bare_tag_for_1_21_8_and_a_holder_set_in_the_pinned_layout() {
+        // BlocksAttacks of a shield: 0.25 s, cooldown scale 1.0, no damage reductions, item damage
+        // 1.0 / 0.0 / 1.0, bypassedBy #minecraft:bypasses_shield (a named HolderSet: 0, then the tag),
+        // no block or disable sound.
+        let pinned = bytes(concat!(
+            "3e800000",
+            "3f800000",
+            "00",
+            "3f800000",
+            "00000000",
+            "3f800000",
+            "01",
+            "00",
+            "19",
+            "6d696e6563726166743a62797061737365735f736869656c64",
+            "00",
+            "00",
+        ));
+        let older = bytes(concat!(
+            "3e800000",
+            "3f800000",
+            "00",
+            "3f800000",
+            "00000000",
+            "3f800000",
+            "01",
+            "19",
+            "6d696e6563726166743a62797061737365735f736869656c64",
+            "00",
+            "00",
+        ));
+        assert_eq!(skip::blocks_attacks_bypass(&pinned, false).unwrap(), older);
+        assert_eq!(skip::blocks_attacks_bypass(&older, true).unwrap(), pinned);
     }
 
     #[test]

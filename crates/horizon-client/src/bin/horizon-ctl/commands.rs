@@ -138,6 +138,11 @@ const STATUS_REPLY: &[Field] = &[
     ),
     f("fps", "number", "frames per second"),
     f("frames", "integer", "frames drawn so far"),
+    f(
+        "not_drawn",
+        "string|null",
+        "why the last frame was not drawn (suspended, acquire_timeout, occluded, outdated, lost, screenshot_only, ...); null when it was",
+    ),
     f("ticks", "integer", "game ticks so far"),
     f("day_time", "integer", "the world's time of day, ticks"),
     f("uptime_seconds", "number", "seconds since the game started"),
@@ -148,7 +153,12 @@ const STATUS_REPLY: &[Field] = &[
     f(
         "pending_chunks",
         "integer",
-        "chunks still being generated, meshed, uploaded or received",
+        "chunks this client is still generating, meshing or uploading; columns a server has not sent yet are not counted (see terrain_loading)",
+    ),
+    f(
+        "terrain_loading",
+        "boolean",
+        "near terrain still coming in: the view's outermost columns, generation, meshes, uploads or the server's backlog",
     ),
     f(
         "streaming",
@@ -173,7 +183,7 @@ const STATUS_REPLY: &[Field] = &[
     f(
         "server",
         "object|null",
-        "the connected server's address, name and state; null when not connected",
+        "the connected server's address, name and state (status is connection or terrain-loading text, empty once the client has sent its loaded packet); null when not connected",
     ),
 ];
 
@@ -282,6 +292,23 @@ const CONFIRM: Param = Param {
 
 /// MCP tools that delete or overwrite the player's things (`destructiveHint`).
 pub const DESTRUCTIVE: &[&str] = &["world-delete", "fill", "setblock"];
+/// MCP tools whose result can hold text other people wrote (chat, signs, books, names, MOTDs,
+/// log lines, item names and lore): the MCP server labels it untrusted data (docs/security.md).
+pub const UNTRUSTED: &[&str] = &[
+    "events",
+    "messages",
+    "inventory",
+    "container",
+    "screen",
+    "ui",
+    "entities",
+    "wait-for",
+    "logs",
+    "servers",
+    "book",
+    "friends",
+    "lan",
+];
 /// MCP tools that reach other players or the network (`openWorldHint`): only when the player asks.
 pub const OPEN_WORLD: &[&str] = &["connect", "lan", "friends", "chat", "command"];
 
@@ -315,7 +342,7 @@ pub const COMMANDS: &[Cmd] = &[
     // Session
     cmd!("launch", Session, "launch [--world NAME] [--seed N] [--creative] [--version TAG] [--game PATH] [--wait] [GAME ARGS...]",
         "start Horizon with the control socket and wait until it answers",
-        "Finds the game in this order: --game PATH; a horizon-client next to horizon-ctl (a build folder, a release folder or a launcher install); the newest version installed by the Horizon launcher (--version TAG picks one). Launcher installs run with their prepared resources and keep saves in the game home ($HORIZON_HOME, else ~/.local/share/horizon). --wait also waits until the player has spawned and chunks are loaded. Other arguments go to the game (horizon-client --help lists them). The game's output goes to a .log file beside the socket.",
+        "Finds the game in this order: --game PATH; a horizon-client next to horizon-ctl (a build folder, a release folder or a launcher install); the newest version installed by the Horizon launcher (--version TAG picks one). Launcher installs run with their prepared resources and keep saves in the game home ($HORIZON_HOME, else ~/.local/share/horizon). --wait also waits until the player has spawned and the world has loaded. Other arguments go to the game (horizon-client --help lists them). The game's output goes to a .log file beside the socket.",
         ["horizon-ctl launch --world Survival --seed 42 --wait", "horizon-ctl launch --world Flat --creative --render-distance 8"],
         &[flag("world", Ty::Str, "world folder to open or create"), flag("seed", Ty::Str, "seed for a new world"), flag("creative", Ty::Bool, "creative mode for a new world"),
           flag("version", Ty::Str, "an installed launcher version tag such as v2026.10.13"), flag("game", Ty::Str, "path to a horizon-client binary"),
@@ -324,7 +351,7 @@ pub const COMMANDS: &[Cmd] = &[
           flag("headless", Ty::Bool, "no display, window or GPU: a player that plays through these commands only (no screenshots)")],
         mcp: true, local: true),
     cmd!("wait-for", Session, "wait-for screen NAME|widget ID|loaded|chat TEXT|event KIND [--timeout S] [--since SEQ]", "wait until the game reaches a state, then reply",
-        "screen takes the names state shows (playing, inventory, paused, dead, title...); widget an id from ui; loaded means a world is open, the player is in it and no chunk is pending; chat a new line containing TEXT; event a kind from events (death, respawn, item, screen...). chat and event count from --since SEQ (take last from events before acting), else from now. A timeout (default 30 s) is an error with kind timeout.",
+        "screen takes the names state shows (playing, inventory, paused, dead, title...); widget an id from ui; loaded means a world is open, the player is in it, its view's columns are in and no chunk is pending; chat a new line containing TEXT; event a kind from events (death, respawn, item, screen...). chat and event count from --since SEQ (take last from events before acting), else from now. A timeout (default 30 s) is an error with kind timeout.",
         ["horizon-ctl wait-for screen inventory", "horizon-ctl wait-for loaded --timeout 120", "horizon-ctl wait-for chat joined the game", "horizon-ctl wait-for event death --timeout 600"],
         &[flag("timeout", Ty::Num, "seconds (default 30)"), flag("since", Ty::Int, "chat and event: count from this event seq"), p("condition", Ty::Enum(&["screen", "widget", "loaded", "chat", "event"]), "what to wait for"), opt("value", Ty::Rest, "the screen name, widget id, chat text or event kind")], mcp: true, local: false),
     cmd!("events", Observe, "events [--since SEQ] [--limit N]", "what happened since SEQ, oldest first: screens, chat, deaths, respawns, items gained or lost, damage taken (hurt, with its cause), healing, food, dimensions, worlds",
@@ -333,8 +360,8 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("input-log", Observe, "input-log [--since SEQ] [--limit N] [--origin user|agent|game]", "recent input and who caused it: a person, an agent or the game",
         "Every event has seq, tick and origin. `user` is the window's own keyboard, mouse or pad; `agent` is the control socket (this tool); `game` is input the game made up. A `user-input` event in `events` means a person stepped in while an agent was driving. The game keeps the newest 512.",
         ["horizon-ctl input-log", "horizon-ctl input-log --origin user --limit 20", "horizon-ctl input-log --since 120"], &[flag("since", Ty::Int, "only events after this seq"), flag("limit", Ty::Int, "newest N events"), flag("origin", Ty::Enum(&["user", "agent", "game"]), "user, agent or game")], mcp: true, local: false),
-    cmd!("wait-ready", Session, "wait-ready [SECONDS]", "wait until the player has spawned and no chunks are pending",
-        "Polls status every 250 ms; replies with the status, or an error after SECONDS (default 120).",
+    cmd!("wait-ready", Session, "wait-ready [SECONDS]", "wait until the player has spawned and the world has loaded",
+        "Polls status every 250 ms until the player is in, no chunk work is pending, the view holds the columns its render distance has (view_chunks) and terrain_loading is false; replies with the status, or an error after SECONDS (default 120).",
         ["horizon-ctl wait-ready 300"], &[opt("seconds", Ty::Num, "how long to wait (default 120)")], mcp: true, local: true),
     cmd!("logs", Session, "logs [--lines N] [--crash]", "the end of the game's log, or its newest crash report",
         "Reads the game home ($HORIZON_HOME, else ~/.local/share/horizon): logs/latest.log (the last N lines, default 100) or, with --crash, the newest file in crash-reports. Read-only; works whether the game runs or not.",
@@ -369,6 +396,12 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("screenshot", Session, "screenshot PATH", "write the next rendered frame as a PNG",
         "Relative paths are taken from horizon-ctl's directory. Over MCP the image is returned directly.",
         ["horizon-ctl screenshot view.png"], &[], mcp: true, local: false),
+    cmd!("panorama", Session, "panorama PATH [--size N] [--format cube|equirect]", "write a 360-degree capture of the world, without any GUI, as one equirectangular PNG or six cube-face PNGs",
+        "Draws the six 90-degree cube faces from the player's eye, one a frame over six frames, into a target that is never shown: only the world (sky, terrain, entities), no HUD, hand, open screen, chat, overlay or mod GUI, and the window's own frames are untouched. The faces are read back without waiting for the GPU and written on a worker; the reply comes once the files exist. cube writes PATH_south.png, _west, _north, _east, _up and _down (PATH's .png is dropped first); equirect (the default) writes PATH, four faces wide and two tall (at most 8192x4096) with the player's heading in the middle column. --size is a face's side in pixels, 16 to 4096 (default 1024). Relative paths are taken from horizon-ctl's directory. With --headless it answers as screenshot does.",
+        ["horizon-ctl panorama view.png", "horizon-ctl panorama faces/day.png --size 2048 --format cube"],
+        &[p("path", Ty::Str, "the PNG to write (cube: the name the faces' names are added to)"),
+          flag("size", Ty::Int, "a cube face's side in pixels, 16 to 4096 (default 1024)"),
+          flag("format", Ty::Enum(&["cube", "equirect"]), "equirect: one picture (default); cube: six faces")], mcp: true, local: false),
     // Observe
     cmd!("state", Observe, "state", "player, world, screen and crosshair target in one reply",
         "position, block_pos, eye, yaw, pitch, velocity, on_ground, health, food, saturation, xp, effects, gamemode, dimension, time, weather, the screen or title menu, the held item, what the crosshair points at and whether an action is running.",
@@ -424,6 +457,10 @@ pub const COMMANDS: &[Cmd] = &[
         "Without --over the view jumps. With --over S the turn is mouse motion fed over S seconds with ease-in-out, through the same path as a real mouse (sensitivity, inverted axes, cinematic camera), and the reply comes once it is done.",
         ["horizon-ctl turn 45 0", "horizon-ctl turn -90 10 --over 0.5"],
         &[p("dyaw", Ty::Num, "yaw change in degrees"), p("dpitch", Ty::Num, "pitch change in degrees"), OVER], mcp: true, local: false),
+    cmd!("camera", Move, "camera pose X Y Z YAW PITCH | camera off | camera status", "draw the world from a view-only camera pose",
+        "Only the rendered picture, sound listener and camera-facing billboards use the pose. The player entity, input, movement packets and the chunks the server streams stay unchanged; camera off returns to normal. On a server this is the camera primitive to use where tp would be corrected as invalid movement. Values must be finite; pitch clamps to -90..90. Studio freecam keeps its existing precedence while it is flying.",
+        ["horizon-ctl camera pose 12 70 -8 42 -12", "horizon-ctl camera status", "horizon-ctl camera off"],
+        &[p("action", Ty::Enum(&["pose", "off", "status"]), "pose, off or status"), opt("x", Ty::Num, "camera X for pose"), opt("y", Ty::Num, "camera Y for pose"), opt("z", Ty::Num, "camera Z for pose"), opt("yaw", Ty::Num, "camera yaw for pose"), opt("pitch", Ty::Num, "camera pitch for pose")], mcp: true, local: false),
     cmd!("mouse-move", Move, "mouse-move DX DY", "move the mouse: relative motion that turns the view like a player's mouse",
         "DX and DY are mouse units (pixels of relative motion) added to the frame's accumulated movement and turned by MouseHandler.turnPlayer: degrees = units x 0.15 x (sensitivity x 0.6 + 0.2)^3 x 8 (without the 8 while scoping), inverted axes and the cinematic camera included. Positive DX turns right, positive DY looks down. Works in the world with no screen open; replies with yaw and pitch after the frame that turned.",
         ["horizon-ctl mouse-move 100 0", "horizon-ctl mouse-move -25 40"],
@@ -493,7 +530,7 @@ pub const COMMANDS: &[Cmd] = &[
         &[p("slot", Ty::Int, "slot id"), opt("right", Ty::Bool, "right-click"), opt("shift", Ty::Bool, "shift-click")], mcp: true, local: false),
     cmd!("close", Screens, "close", "close the open menu and return to the game", "", ["horizon-ctl close"], &[], mcp: true, local: false),
     cmd!("ui", Screens, "ui", "every widget of the open screen: id, kind, label, bounds, value",
-        "Kinds: button, slider (value 0..1), field, row (worlds, servers, packs, languages), tab (selected), slot (slot-ID, with its stack). Ids come from labels (\"FOV: 70\" is fov, a repeat gets -2) or kind-N without one, and stay put when a value changes. Reflects the last drawn frame (frame counts them).",
+        "Kinds: button, slider (value 0..1), field, row (worlds, servers, packs, languages), tab (selected), slot (slot-ID, with its stack). Registered ids such as singleplayer, options, fov and done stay the same in every language; labels remain translated. Other ids fall back to the drawn label (a repeat gets -2) or kind-N without one. Reflects the last drawn frame (frame counts them).",
         ["horizon-ctl ui"], &[], mcp: true, local: false),
     cmd!("click", Screens, "click ID [right|middle] [shift]", "click a widget of ui by its id, as the mouse would",
         "A field takes focus (then type); slot-ID clicks a slot like click-slot. middle presses the middle button (pick block: a creative player clones the stack).",
@@ -589,9 +626,9 @@ pub const COMMANDS: &[Cmd] = &[
     cmd!("mcp", Scripting, "mcp [--paced]", "serve the Model Context Protocol on stdin/stdout, one tool per command",
         "Add it to an MCP client as a stdio server: command horizon-ctl, args [\"mcp\"] (with --socket PATH first if needed). The screenshot tool returns the image. --paced stops a single-player world between tool calls: the pause menu opens after each action and closes before the next, so time passes only while an action (or wait) runs, not while the agent thinks; reading tools (state, inventory, entities, events...) leave it paused.",
         ["horizon-ctl mcp", "horizon-ctl mcp --paced"], &[], mcp: false, local: true),
-    cmd!("bench", Scripting, "bench SECONDS [raw]", "reset frame stats, wait, reply with the summary", "", ["horizon-ctl bench 10", "horizon-ctl bench 4 raw"], &[p("seconds", Ty::Num, "how long to measure"), opt("raw", Ty::Bool, "every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build)")], mcp: true, local: false),
+    cmd!("bench", Scripting, "bench SECONDS [raw]", "reset frame stats, wait, reply with the summary", "After gpu-passes on, gpu_passes holds the median GPU time of each of Horizon's own passes and shader_passes each of the shader pack's (its sky, shadow map, post passes and tone map, by the names F3 shows: a stage's name, else its file's, and Tonemap for the tone map with or without a [tonemap]).", ["horizon-ctl bench 10", "horizon-ctl bench 4 raw"], &[p("seconds", Ty::Num, "how long to measure"), opt("raw", Ty::Bool, "every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build)")], mcp: true, local: false),
     cmd!("stats", Scripting, "stats [reset] [raw]", "frame-time summary since the last reset", "A build with the alloc-count feature adds alloc: the window thread's allocations and KiB per frame and all threads' allocations per second, else null.", ["horizon-ctl stats"], &[opt("reset", Ty::Bool, "start counting again"), opt("raw", Ty::Bool, "every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build)")], mcp: true, local: false),
-    cmd!("gpu-passes", Scripting, "gpu-passes [on|off|detail]", "time Horizon's own render passes on the GPU, shown in F3 and in stats and bench; detail adds dispatch times and, on Vulkan, fragment and vertex counts per world pass", "", ["horizon-ctl gpu-passes on"], &[opt("mode", Ty::Enum(&["on", "off", "detail"]), "on, off or detail; without it, only reports")], mcp: false, local: false),
+    cmd!("gpu-passes", Scripting, "gpu-passes [on|off|detail]", "time Horizon's own render passes and the shader pack's on the GPU, shown in F3 and in stats and bench; detail adds dispatch times and, on Vulkan, fragment and vertex counts per world pass", "", ["horizon-ctl gpu-passes on"], &[opt("mode", Ty::Enum(&["on", "off", "detail"]), "on, off or detail; without it, only reports")], mcp: false, local: false),
     cmd!("trace", Scripting, "trace [FILE [SECONDS] | stop]", "write every thread's timed spans to FILE as a .hzperf capture holding a timeline, for SECONDS or until stop",
         "Each span (ticks by system, streaming, uploads, far terrain, lighting, the renderer) is recorded on the thread that ran it, with its depth; the timeline stops after 60 seconds. trace stop replies with the file's path once it is whole. Without arguments, only reports whether a trace is being written. HORIZON_TRACE=FILE writes one from the start; horizon-trace on a dedicated server's console writes one to reports/. Open the file in the web UI. See docs/graphics.md.",
         ["horizon-ctl trace /tmp/frame.hzperf 10", "horizon-ctl trace stop"], &[], mcp: false, local: false),
@@ -605,6 +642,26 @@ pub const COMMANDS: &[Cmd] = &[
           flag("gpu", Ty::Enum(&["passes", "detail"]), "start: also record each render pass's GPU time (detail: its parts and counters too)"),
           flag("no-samples", Ty::Bool, "start: record frame times and health only"), flag("timeline", Ty::Bool, "start: also record every thread's spans, for 60 seconds at most"),
           flag("bench", Ty::Str, "stop: the path of a benchmark report to embed in the capture")], mcp: true, local: false),
+    cmd!("export", Scripting, "export start NAME --size WxH --fps N[/D] [--frames N|--seconds S] [--format png|encoder] [--hud] [--hold] [--no-settle] | export step N | export stop | export status", "capture exact-size offscreen frames on a fixed clock in a private single-player world or replay",
+        "Start requires an --offscreen client and returns the absolute output folder under the game directory’s exports/. \
+        The default format is PNG. With --hold, step N queues N frames and the camera can be moved between steps. \
+        The settle gate waits for chunks, lighting and uploads before capturing. Live export requires a private single-player world. \
+        The integrated server advances once per client tick and resumes its normal clock when export stops. \
+        Opening to LAN, starting splitscreen or losing the server interrupts the take. While live startup or a tick is pending, \
+        save, save-all and other commands that wait on the server return a busy error. Retry them once a held export is idle. \
+        Replay export works without an integrated server. A standalone replay seeks back up to one second and pre-rolls without capture. \
+        An in-world replay starts at its current position because it cannot seek backwards. Finish, stop and failure emit an export event.",
+        ["horizon-ctl export start take --size 1080x1920 --fps 30000/1001 --frames 90", "horizon-ctl export step 1", "horizon-ctl export status", "horizon-ctl export stop"],
+        &[p("action", Ty::Enum(&["start", "step", "stop", "status"]), "export operation"), opt("name_or_count", Ty::Str, "folder name for start or positive frame count for step"),
+          flag("size", Ty::Str, "start: dimensions in pixels, WxH"), flag("fps", Ty::Str, "start: frames per second as N or N/D"),
+          flag("frames", Ty::Int, "start: frame limit"), flag("seconds", Ty::Num, "start: duration limit in seconds, rounded up to a whole frame"),
+          flag("format", Ty::Enum(&["png", "encoder"]), "start: PNG sequence (default) or external encoder"),
+          flag("hud", Ty::Bool, "start: keep the HUD"), flag("hold", Ty::Bool, "start: wait for explicit steps"),
+          flag("no-settle", Ty::Bool, "start: capture before pending terrain work has finished")], mcp: true, local: false),
+    cmd!("audio", Scripting, "audio status | audio record start PATH | audio record stop | audio record status", "the listener, the live output and an explicit capture of Horizon's own final mix to a float WAV",
+        "status replies with the listener position, yaw and pitch, the live output device and format (null without a stream) and the active or last capture. record start PATH records only Horizon's own finished mix (after spatialization and the limiter) as 32-bit float WAV in the output's format; it never starts by itself, never overwrites an existing file and needs the primary live output. record stop replies after the writer finalizes the WAV, with its final counters and timing (started_stream_frame, ended_stream_frame, started_unix_ms, started_tick, frames_written) for aligning audio with video. record status gives the same for the running or last capture; capture_error is a take failure, not a query failure. A capture that overflows, or whose output device is lost or reopened, ends as failed with the frames it wrote; starting twice is an error; stop reports the last take if it failed before the request.",
+        ["horizon-ctl audio status", "horizon-ctl audio record start take.wav", "horizon-ctl audio record status", "horizon-ctl audio record stop"],
+        &[p("kind", Ty::Enum(&["status", "record"]), "audio status, or record a capture"), opt("action", Ty::Enum(&["start", "stop", "status"]), "record: start, stop or status"), opt("path", Ty::Rest, "record start: the WAV file to write")], mcp: true, local: false),
     cmd!("screenshot-sequence", Scripting, "screenshot-sequence FRAMES STEP_MS PATH|cancel", "draw a shader pack's first FRAMES frames on a set clock and write the last as a PNG",
         "Needs HORIZON_STILL and a frozen world (docs/agent-control.md). The pack starts over, frame n's clock is n frames and (n - 1) × STEP_MS milliseconds, the PNG is written as screenshot PATH writes it, and the reply comes once it is. Relative paths are taken from horizon-ctl's directory. cancel stops a running sequence.",
         ["horizon-ctl screenshot-sequence 64 50 frame64.png", "horizon-ctl screenshot-sequence 64 16.666667 frame64.png", "horizon-ctl screenshot-sequence cancel"],
@@ -782,6 +839,14 @@ pub fn markdown() -> String {
                 }
             ));
         }
+        if group == Group::World {
+            out.push_str(
+                "\n`tp`, `give`, `xp`, `enchant`, `potion`, `effect`, `time`, `summon`, and a writing\n\
+                 `container` require the world's host. To ask a multiplayer server to act, use `command`\n\
+                 with the corresponding server command; the server checks the player's permissions.\n\
+                 Reading `container` as a guest returns the items the client currently knows.\n",
+            );
+        }
     }
     out.push_str(
         "\n## Replies\n\nThe reply fields of the commands described so far (more follow, a group at a \
@@ -889,6 +954,12 @@ pub fn line_for(c: &Cmd, args: &Value) -> Result<Vec<String>, String> {
                 if p.ty != Ty::Bool {
                     return Err(format!("{} must be a {}", p.name, ty_name(p.ty)));
                 }
+                // A required boolean given false does not satisfy it: `confirm: false`
+                // must refuse here, not silently drop `--confirm` and fail later (or,
+                // on a command that never checks, run unconfirmed).
+                if p.required && !*b {
+                    return Err(format!("{} must be true", p.name));
+                }
                 if *b {
                     if p.flag {
                         flags.push(format!("--{}", p.name));
@@ -974,6 +1045,79 @@ mod tests {
     }
 
     #[test]
+    fn the_export_tool_uses_the_same_commands_as_the_cli() {
+        let cmd = find("export").unwrap();
+        assert!(cmd.mcp);
+        assert_eq!(
+            line_for(
+                cmd,
+                &json!({
+                    "action": "start",
+                    "name_or_count": "take",
+                    "size": "1080x1920",
+                    "fps": "30000/1001",
+                    "frames": 90,
+                    "hold": true,
+                    "no-settle": true,
+                })
+            )
+            .unwrap(),
+            [
+                "export",
+                "start",
+                "take",
+                "--size",
+                "1080x1920",
+                "--fps",
+                "30000/1001",
+                "--frames",
+                "90",
+                "--hold",
+                "--no-settle"
+            ],
+        );
+        assert_eq!(
+            line_for(cmd, &json!({"action": "step", "name_or_count": 2})).unwrap(),
+            ["export", "step", "2"],
+        );
+        for action in ["status", "stop"] {
+            assert_eq!(
+                line_for(cmd, &json!({"action": action})).unwrap(),
+                ["export", action]
+            );
+        }
+    }
+
+    #[test]
+    fn the_audio_tool_uses_the_same_commands_as_the_cli() {
+        let cmd = find("audio").unwrap();
+        assert!(cmd.mcp);
+        assert_eq!(
+            line_for(cmd, &json!({ "kind": "status" })).unwrap(),
+            ["audio", "status"]
+        );
+        assert_eq!(
+            line_for(
+                cmd,
+                &json!({ "kind": "record", "action": "start", "path": "take.wav" })
+            )
+            .unwrap(),
+            ["audio", "record", "start", "take.wav"]
+        );
+        for action in ["stop", "status"] {
+            assert_eq!(
+                line_for(cmd, &json!({ "kind": "record", "action": action })).unwrap(),
+                ["audio", "record", action]
+            );
+        }
+        assert!(
+            line_for(cmd, &json!({}))
+                .unwrap_err()
+                .contains("kind is required")
+        );
+    }
+
+    #[test]
     fn mcp_arguments_become_command_lines() {
         let goto = find("goto").unwrap();
         let words = line_for(
@@ -1007,6 +1151,19 @@ mod tests {
         assert_eq!(
             line_for(turn, &json!({ "dyaw": -90, "dpitch": 10.5, "over": 0.5 })).unwrap(),
             ["turn", "-90", "10.5", "--over", "0.5"]
+        );
+        let camera = find("camera").unwrap();
+        assert_eq!(
+            line_for(
+                camera,
+                &json!({ "action": "pose", "x": 12, "y": 70, "z": -8, "yaw": 42, "pitch": -12 })
+            )
+            .unwrap(),
+            ["camera", "pose", "12", "70", "-8", "42", "-12"]
+        );
+        assert_eq!(
+            line_for(camera, &json!({ "action": "off" })).unwrap(),
+            ["camera", "off"]
         );
         let mouse = find("mouse-move").unwrap();
         assert_eq!(tool_name(mouse), "mouse_move");
@@ -1120,6 +1277,14 @@ mod tests {
             line_for(delete, &json!({ "folder": "A", "confirm": true })).unwrap(),
             ["world-delete", "A", "--confirm"]
         );
+        // confirm: false (or missing) is a much earlier refusal than the game's:
+        // a required boolean is not satisfied by false.
+        for args in [
+            json!({ "folder": "A", "confirm": false }),
+            json!({ "folder": "A" }),
+        ] {
+            assert!(line_for(delete, &args).is_err(), "{args}");
+        }
         let lan = find("lan").unwrap();
         assert_eq!(
             line_for(lan, &json!({ "action": "open", "commands": true })).unwrap(),

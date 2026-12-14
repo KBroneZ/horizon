@@ -1,22 +1,29 @@
 //! Behaviour tables built once from the pinned client resources.
 use super::{
-    Behaviours, GameplayStateSource,
+    Behaviours, GameplayStateSource, HotTags,
     classes::{Class, ClassSet, Interface},
     states::{BlockId, PropKey, StateTable},
 };
 use crate::{
     collision::CachedCollisionRegistry,
     compression::invalid,
-    fluid::{FluidBlockBindings, FluidKind, FluidMask, FluidState},
+    fluid::{FluidBlockBindings, FluidKind, FluidState},
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
     worldgen::tags::TagDefinitions,
 };
+pub(crate) use cache::keyed as keyed_snapshots;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
-use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[path = "data/cache.rs"]
 mod cache;
 pub(super) use cache::set_dir as set_cache_dir;
+pub use cache::shared as snapshots;
 
 /// Per-state flags read from vanilla accessors over an empty level.
 pub mod state_flags {
@@ -49,7 +56,7 @@ pub enum PushReaction {
     IgnoreEntity,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StateFacts {
     pub flags: u32,
     /// isFaceSturdy bits: support type (FULL, CENTER, RIGID) * 6 + direction.
@@ -61,7 +68,9 @@ pub struct StateFacts {
     pub emission: u8,
     pub dampening: u8,
     pub hardness: f32,
+    /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
+    pub(crate) resolved_push: super::piston_reactions::CachedReaction,
     pub instrument: u8,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
@@ -148,12 +157,12 @@ pub(crate) fn analyse_shape(shape: &VoxelShape) -> io::Result<ShapeInfo> {
 /// Fluid tags as masks over `FluidKind::mask`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FluidTags {
-    pub water: FluidMask,
-    pub lava: FluidMask,
-    pub supports_frogspawn: FluidMask,
-    pub supports_lily_pad: FluidMask,
-    pub supports_sugar_cane_adjacently: FluidMask,
-    pub bubble_column_can_occupy: FluidMask,
+    pub water: u8,
+    pub lava: u8,
+    pub supports_frogspawn: u8,
+    pub supports_lily_pad: u8,
+    pub supports_sugar_cane_adjacently: u8,
+    pub bubble_column_can_occupy: u8,
 }
 
 /// A set of blocks (a resolved block tag).
@@ -203,6 +212,10 @@ pub struct BlockData {
     pub feature: Option<Arc<str>>,
     pub grow_probability: f64,
     pub growth_direction: Direction,
+    /// Declared head/body pair for a custom growing-plant family.
+    pub growing_plant_head: Option<BlockId>,
+    pub growing_plant_body: Option<BlockId>,
+    pub growing_plant_kelp: bool,
     pub schedule_fluid_ticks: bool,
     pub weather: u8,
     pub ignite_odds: i32,
@@ -343,7 +356,6 @@ named_blocks! {
     torchflower = "torchflower",
     pitcher_plant = "pitcher_plant",
     pitcher_crop = "pitcher_crop",
-    moss_block = "moss_block",
     short_grass = "short_grass",
     tall_grass = "tall_grass",
     fern = "fern",
@@ -418,9 +430,6 @@ tags! {
     sand = "sand",
     ice = "ice",
     snow = "snow",
-    infiniburn_overworld = "infiniburn_overworld",
-    infiniburn_nether = "infiniburn_nether",
-    infiniburn_end = "infiniburn_end",
     soul_fire_base_blocks = "soul_fire_base_blocks",
     washed_away_by_fluids = "washed_away_by_fluids",
     blocks_fluid_flow = "blocks_fluid_flow",
@@ -627,9 +636,6 @@ pub fn load_registry(root: &Path) -> io::Result<BlockRegistry> {
 
 /// [`load_registry`] with each state's `(air, fluid)` columns.
 pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(bool, bool)>)> {
-    // The root's mod fluids join the fluid table first: every fluid state
-    // read from this registry (cached or not) may name one.
-    crate::fluid::load_mod_fluids(root)?;
     if let Some(cached) = cache::load_registry(root) {
         return Ok(cached);
     }
@@ -734,6 +740,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
         return Err(fail("fluid registry order differs from Horizon's"));
     }
 
+    let fluid_state_definitions = crate::fluid_definitions::load(behaviour, &fluids)?;
+
     // Tags.
     let bundle = read_json(&root.join("block-tags.json"))?;
     let mut definitions = TagDefinitions::default();
@@ -764,6 +772,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         all_tags.insert(name.clone(), Arc::new(set));
     }
     let tags = Tags::resolve(&all_tags);
+    let hot_tags = HotTags::resolve(&all_tags);
     let tag = |name: &str| -> Option<Arc<BlockSet>> {
         all_tags
             .get(name.strip_prefix('#').unwrap_or(name))
@@ -812,17 +821,15 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .map_err(|e| invalid(e.to_string()))?;
     }
     let fluid_built = fluid_definitions
-        .build(|name, _| FluidKind::from_name(name).map(|kind| kind.index() as u32))
+        .build(|name, _| FluidKind::from_name(name).and_then(FluidKind::vanilla_index))
         .map_err(|e| invalid(e.to_string()))?;
-    let fluid_mask = |name: &str| -> FluidMask {
+    let fluid_mask = |name: &str| -> u8 {
         fluid_built
             .tags
             .get(name)
             .into_iter()
             .flatten()
-            .fold(0, |mask, kind| {
-                mask | FluidKind::from_index(*kind as usize).map_or(0, FluidKind::mask)
-            })
+            .fold(0, |mask, kind| mask | 1 << kind)
     };
     let fluid_tags = FluidTags {
         water: fluid_mask("minecraft:water"),
@@ -832,6 +839,57 @@ fn build_with_gameplay<G: GameplayStateSource>(
         supports_sugar_cane_adjacently: fluid_mask("minecraft:supports_sugar_cane_adjacently"),
         bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
     };
+
+    // Item tags, read like the fluid ones from the prepared data (nested tag
+    // files included). A root without them (synthetic fixtures) leaves every
+    // tag empty instead of failing the load.
+    let mut item_definitions = TagDefinitions::default();
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut pending = vec![(item_dir.clone(), PathBuf::new())];
+        while let Some((dir, relative)) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    let Some(file_name) = path.file_name() else {
+                        continue;
+                    };
+                    let mut nested = relative.clone();
+                    nested.push(file_name);
+                    pending.push((path, nested));
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let mut id = relative.clone();
+                id.push(stem);
+                // Join with `/`: identifiers reject the platform separator
+                // (`\` on Windows) that `to_string_lossy` would produce for
+                // nested tags like `enchantable/weapon`.
+                let name = id
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                item_definitions
+                    .apply_json(
+                        &format!("minecraft:{name}"),
+                        "vanilla",
+                        &fs::read_to_string(&path)?,
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+        }
+    }
+    let item_built = item_definitions
+        .build(|name, _| Some(name.to_owned()))
+        .map_err(|e| invalid(e.to_string()))?;
+    let item_tags: HashMap<String, HashSet<String>> = item_built
+        .tags
+        .into_iter()
+        .map(|(name, members)| (name, members.into_iter().collect()))
+        .collect();
 
     // Per-state facts.
     let mut facts = Vec::with_capacity(table.state_count());
@@ -859,21 +917,30 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 flags |= bit;
             }
         }
-        let fluid_kind =
-            FluidKind::from_index(int(2) as usize).ok_or_else(|| fail("invalid exported fluid"))?;
-        let mut fluid = FluidState::new(
+        let fluid_kind = FluidKind::ALL
+            .get(int(2) as usize)
+            .copied()
+            .ok_or_else(|| fail("invalid exported fluid"))?;
+        let fluid = FluidState::new(
             fluid_kind,
             int(3) as u8,
             row.get(4).and_then(Value::as_bool).unwrap_or(false),
         );
-        // A mod's liquid block copies its template's row (vanilla water or
-        // lava): it holds its own fluid.
-        if let Some(state) = registry.state(BlockStateId(id as u32))
-            && FluidKind::of_liquid_block(&state.name).is_some()
-        {
-            fluid = FluidState::from_block(state)?;
-        }
+        let fluid = registry
+            .state(BlockStateId(id as u32))
+            .map(crate::fluid::mod_fluid_of_block)
+            .transpose()?
+            .flatten()
+            .unwrap_or(fluid);
+        let push = match game.text("push") {
+            "PUSH" => PushReaction::Push,
+            "POPPED" => PushReaction::Popped,
+            "IMMOVEABLE" => PushReaction::Immoveable,
+            "IGNORE_ENTITY" => PushReaction::IgnoreEntity,
+            _ => PushReaction::PushPull,
+        };
         facts.push(StateFacts {
+            resolved_push: super::piston_reactions::CachedReaction::new(push),
             flags,
             sturdy: int(0) as u32,
             weak: int(5) as u32,
@@ -882,13 +949,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             emission: game.unsigned("emission") as u8,
             dampening: game.unsigned("dampening") as u8,
             hardness: game.number("hardness") as f32,
-            push: match game.text("push") {
-                "PUSH" => PushReaction::Push,
-                "POPPED" => PushReaction::Popped,
-                "IMMOVEABLE" => PushReaction::Immoveable,
-                "IGNORE_ENTITY" => PushReaction::IgnoreEntity,
-                _ => PushReaction::PushPull,
-            },
+            push,
             instrument: instrument_index(row.get(8).and_then(Value::as_str).unwrap_or("HARP")),
             shape: shape_ids[id],
         });
@@ -990,9 +1051,14 @@ fn build_with_gameplay<G: GameplayStateSource>(
             })
             .map(|s| interned(&mut strings, s));
         let growth_direction = match field("growthDirection").and_then(Value::as_str) {
-            Some("DOWN") => Direction::Down,
+            Some("DOWN" | "down") => Direction::Down,
             _ => Direction::Up,
         };
+        let growing_plant_head = block_field("growingPlantHead");
+        let growing_plant_body = block_field("growingPlantBody");
+        let growing_plant_kelp = field("growingPlantKelp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let default = table.default_state(block);
         let sound = &gameplay_states[default.0 as usize];
         let sounds = Arc::new(Sounds {
@@ -1025,6 +1091,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
             growth_direction,
+            growing_plant_head,
+            growing_plant_body,
+            growing_plant_kelp,
             schedule_fluid_ticks: field("scheduleFluidTicks")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
@@ -1126,17 +1195,21 @@ fn build_with_gameplay<G: GameplayStateSource>(
         named,
         tags,
         all_tags,
+        hot_tags,
         facts,
         shapes,
         shape_info,
         fluid_tags,
+        fluid_definitions: fluid_state_definitions,
         blocks,
         items,
+        item_tags,
         potted_by_content,
         liquid_blocks,
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),
+        block_maps: Default::default(),
     })
 }
 

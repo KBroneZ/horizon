@@ -87,9 +87,18 @@ pub struct PackInputs {
     pub end_flash_direction: Vec3,
     /// The dimension type's `ambient_light` (`ambientLight`).
     pub ambient_light: f32,
+    /// The camera's dimension for a Horizon pack (`Frame.dimension`): 0 the Overworld, -1 the
+    /// Nether, 1 the End, 2 one a data pack or a mod adds.
+    pub dimension: i32,
     /// The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness):
     /// `playerMood` and `constantMood`.
     pub mood: f32,
+    /// `bossBattle`: which boss bar shows, 0 none, 1 custom, 2 the Ender Dragon,
+    /// 3 the Wither, 4 a raid.
+    pub boss_battle: i32,
+    /// `lightningBoltPosition`: the last bolt drawn this frame, camera-relative,
+    /// with `w` 1, or all zero when none was drawn (see [`lightning_bolt_position`]).
+    pub lightning_bolt_position: [f32; 4],
     /// Under `HORIZON_STILL`, the world's ticks: the pack's clock (`frameTimeCounter`,
     /// `frameCounter`) instead of the wall clock and the frames drawn, and smoothed values
     /// (`wetness`, `eyeBrightnessSmooth`, `centerDepthSmooth`) at their targets.
@@ -127,6 +136,17 @@ impl FrameTiming {
 /// 192.33 in the Nether and the End, in every program kind our probe packs read it from.
 pub fn cloud_height(sky: &crate::environment::Sky) -> f32 {
     sky.cloud_height
+}
+
+/// The `lightningBoltPosition` uniform (spec 5.2) for the bolts drawn this frame, in draw
+/// order: the last one's foot relative to the camera, in double precision as the bolt
+/// renderer offsets its instances, with `w` 1; all zero when none was drawn, so a pack tells
+/// a drawn bolt from none by `w` alone.
+pub fn lightning_bolt_position(camera: DVec3, bolts: &[super::lightning::Bolt]) -> [f32; 4] {
+    bolts.last().map_or([0.0; 4], |bolt| {
+        let d = (DVec3::from_array(bolt.at) - camera).as_vec3();
+        [d.x, d.y, d.z, 1.0]
+    })
 }
 
 /// The local player's state behind Iris's status uniforms (`currentPlayerHealth`,
@@ -204,37 +224,42 @@ impl Value {
 
     /// Writes the value as the type the pack declared, at `offset` of a std140 block.
     pub fn write(&self, ty: &str, out: &mut [u8], offset: usize) {
-        let ints = matches!(ty, "int" | "bool" | "uint") || ty.starts_with(['i', 'u']);
-        let (floats, integers): ([f32; 16], [i32; 16]) = match *self {
-            Value::F(f) => (f, f.map(|v| v as i32)),
-            Value::I(i) => {
-                let mut f = [0.0; 16];
-                let mut v = [0; 16];
-                for k in 0..3 {
-                    f[k] = i[k] as f32;
-                    v[k] = i[k];
-                }
-                (f, v)
-            }
+        let count = match ty.as_bytes().last() {
+            Some(n @ b'2'..=b'4') if ty.contains("vec") => (n - b'0') as usize,
+            _ => 1,
         };
-        let count = match ty {
-            "mat4" => 16,
-            "mat3" => {
-                // std140: three columns, each padded to a vec4, from the mat4's upper left.
-                for c in 0..3 {
-                    let column: [f32; 3] = std::array::from_fn(|r| floats[c * 4 + r]);
-                    put(out, offset + c * 16, bytemuck::cast_slice(&column));
+        // Most values already have the requested representation. In particular, a float
+        // or matrix write need not convert all 16 components to integers.
+        if ty == "bool" || ty.starts_with(['i', 'u']) {
+            let mut integers = [0; 4];
+            match self {
+                Value::I(i) => integers[..3].copy_from_slice(i),
+                Value::F(f) => {
+                    for (dst, src) in integers[..count].iter_mut().zip(f) {
+                        *dst = *src as i32;
+                    }
                 }
-                return;
             }
-            t => match t.as_bytes().last() {
-                Some(n @ b'2'..=b'4') if t.contains("vec") => (n - b'0') as usize,
-                _ => 1,
-            },
-        };
-        if ints {
             put(out, offset, bytemuck::cast_slice(&integers[..count]));
+            return;
+        }
+
+        let mut converted = [0.0; 16];
+        let floats = match self {
+            Value::F(f) => f,
+            Value::I(i) => {
+                converted[..3].copy_from_slice(&i.map(|v| v as f32));
+                &converted
+            }
+        };
+        if ty == "mat3" {
+            // std140: three columns, each padded to a vec4, from the mat4's upper left.
+            for c in 0..3 {
+                let column = &floats[c * 4..c * 4 + 3];
+                put(out, offset + c * 16, bytemuck::cast_slice(column));
+            }
         } else {
+            let count = if ty == "mat4" { 16 } else { count };
             put(out, offset, bytemuck::cast_slice(&floats[..count]));
         }
     }
@@ -266,6 +291,9 @@ pub const NAMES: &[&str] = &[
     "viewWidth",
     "viewHeight",
     "aspectRatio",
+    "screenSize",
+    "fsrScreenSize",
+    "fsrRenderScale",
     "near",
     "far",
     "rainStrength",
@@ -411,6 +439,8 @@ pub const NAMES: &[&str] = &[
     "horizonWaterPatch31",
     "isElytraFlying",
     "cloudHeight",
+    "bossBattle",
+    "lightningBoltPosition",
 ];
 
 /// What programs that draw the game's geometry (gbuffers, shadow) read as `fogMode`,
@@ -500,13 +530,23 @@ pub fn tilt_matrix(tilt: f32) -> Mat4 {
 
 /// The world direction of the shadow light (7.1): the sun by day, the moon by night.
 pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
+    moon_light(frame, shadow, frame.sky.moon_angle)
+}
+
+/// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`).
+pub fn moon_light(frame: &Frame, shadow: &Shadow, moon_angle: f32) -> Vec3 {
+    body(light_angle(frame, moon_angle), shadow.sun_path_rotation).normalize()
+}
+
+/// The sky angle in degrees of the body that lights the frame: the sun by day, the moon (at
+/// `moon_angle`) by night.
+pub fn light_angle(frame: &Frame, moon_angle: f32) -> f32 {
     let sun_angle = (frame.sky.sun_angle / 360.0 + 0.25).rem_euclid(1.0);
-    let angle = if sun_angle < 0.5 {
+    if sun_angle < 0.5 {
         frame.sky.sun_angle
     } else {
-        frame.sky.moon_angle
-    };
-    body(angle, shadow.sun_path_rotation).normalize()
+        moon_angle
+    }
 }
 
 /// A sky angle in degrees as the fraction of a day Iris 1.11.7 gives packs (`sunAngle`,
@@ -514,6 +554,35 @@ pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
 /// / 360` in floats to the last bit, by day and by night.
 fn day_fraction(degrees: f32) -> f32 {
     (degrees + 90.0) % 360.0 / 360.0
+}
+
+/// The frame's [`WorldLook`](crate::render_slots::WorldLook) for `world_drawn`: `pack` is the
+/// shader pack's sun path rotation and moon angle in degrees, a `shaders/` or a native one (a
+/// native pack's `[sky] moon_period` orbits its moon; `None`: no pack drew the frame).
+pub fn world_look(frame: &Frame, pack: Option<(f32, f32)>) -> crate::render_slots::WorldLook {
+    let sky = &frame.sky;
+    let (tilt, moon) = pack.unwrap_or((0.0, sky.moon_angle));
+    let (fog_color, fog) = super::fog_uniform(frame);
+    let rgb1 = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
+    crate::render_slots::WorldLook {
+        sky_color: rgb1(sky.sky_color),
+        fog_color,
+        fog,
+        sun_direction: body(sky.sun_angle, tilt).normalize(),
+        moon_direction: body(moon, tilt).normalize(),
+        light_direction: body(light_angle(frame, moon), tilt).normalize(),
+        sun_angle: day_fraction(sky.sun_angle),
+        sky_light_factor: sky.sky_light_factor,
+        sky_light_color: sky.sky_light_color,
+        ambient_light_color: sky.ambient_light_color,
+        block_light_tint: sky.block_light_tint,
+        sunrise_color: sky.sunrise_color,
+        star_brightness: sky.star_brightness,
+        underwater: frame.underwater,
+        water_fog_color: frame.water_fog,
+        night_vision: frame.night_vision,
+        shader_pack: pack.is_some(),
+    }
 }
 
 /// `shadowAngle`: the day fraction of the body that casts the shadows, the sun by day and the
@@ -951,6 +1020,14 @@ impl FrameUniforms {
                 "viewWidth" => Value::f(&[size[0] as f32]),
                 "viewHeight" => Value::f(&[size[1] as f32]),
                 "aspectRatio" => Value::f(&[aspect]),
+                // The upscaler a pack runs needs its own view of the frame (#16757): the size
+                // it draws at (`screenSize`, `fsrScreenSize`) is the pack's render size, and
+                // the scale it renders at is 1 — Horizon already divides the world by the
+                // Upscaling ratio, so a pack's FSR pass needs to scale nothing itself. Like
+                // every other name in `NAMES`, these are built-ins: a `uniform.*` of the same
+                // name that a pack declares reads ours (`pack_post::index_in`).
+                "screenSize" | "fsrScreenSize" => Value::f(&[size[0] as f32, size[1] as f32]),
+                "fsrRenderScale" => Value::f(&[1.0]),
                 "near" => Value::f(&[0.05]),
                 // The chunk render distance, not the distant terrain's reach.
                 "far" => Value::f(&[frame.detail_distance]),
@@ -1013,6 +1090,8 @@ impl FrameUniforms {
                 "heldBlockLightValue2" => Value::i(&[inputs.held_light[1]]),
                 "isElytraFlying" => Value::i(&[inputs.elytra_flying as i32]),
                 "cloudHeight" => Value::f(&[inputs.cloud_height]),
+                "bossBattle" => Value::i(&[inputs.boss_battle]),
+                "lightningBoltPosition" => Value::f(&inputs.lightning_bolt_position),
                 "cloudTime" => Value::f(&[inputs.cloud_time]),
                 "ambientLight" => Value::f(&[inputs.ambient_light]),
                 // Iris 1.11.7 gave both the same value in every scene measured.
@@ -1135,8 +1214,8 @@ fn components(name: &str) -> usize {
         | "fogColor"
         | "skyColor"
         | "endFlashPosition" => 3,
-        "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" => 2,
-        "entityColor" => 4,
+        "eyeBrightness" | "eyeBrightnessSmooth" | "atlasSize" | "screenSize" | "fsrScreenSize" => 2,
+        "entityColor" | "lightningBoltPosition" => 4,
         // Horizon's own vec4s, a dynamic light and half a boat's water patch box; their counts
         // are ints.
         n if n.starts_with("horizonDynamicLight") && n != "horizonDynamicLightCount" => 4,
@@ -1339,7 +1418,11 @@ mod tests {
             format!(r#"{{"attributes": {attributes}}}"#),
         )
         .unwrap();
-        let environment = crate::environment::Environment::load_dimension(&root, name).unwrap();
+        let environment = crate::environment::Environment::load_dimension(
+            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+            name,
+        )
+        .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         environment.sample(&crate::environment::Sample {
             day_time: 6000,
@@ -1366,7 +1449,12 @@ mod tests {
 
     #[test]
     fn elytra_and_cloud_height_uniforms_are_written() {
-        assert!(NAMES.ends_with(&["isElytraFlying", "cloudHeight"]));
+        assert!(NAMES.ends_with(&[
+            "isElytraFlying",
+            "cloudHeight",
+            "bossBattle",
+            "lightningBoltPosition"
+        ]));
         let mut out = vec![0u8; 16];
         Value::i(&[1]).write("bool", &mut out, 0);
         assert_eq!(i32::from_ne_bytes(out[0..4].try_into().unwrap()), 1);
@@ -1469,7 +1557,7 @@ pub(super) mod initial_history_tests {
     /// 100-block offset; one it doesn't set is -100.05 (near) or 156 (far).
     #[test]
     fn the_shadow_projection_is_iris_s_for_the_pack_s_planes() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let f = frame(&hud);
         let (o, z, one) = (0, 0x80000000, 0x3f800000);
         type Case = (f32, Option<f32>, Option<f32>, [u32; 4], [u32; 4]);
@@ -1543,7 +1631,7 @@ pub(super) mod initial_history_tests {
     /// flying field of view (76.99999°) at 1280×720, the camera at (13.5, 69.62, -13.5).
     #[test]
     fn the_matrices_are_iris_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(13.5, 68.0 + f64::from(1.62f32), -13.5);
         f.yaw = 90.0;
@@ -1627,7 +1715,7 @@ pub(super) mod initial_history_tests {
     /// angles are vanilla's timeline at those ticks.
     #[test]
     fn the_sun_moon_and_up_are_iris_s_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         let o = 0;
         type Case = (f32, f32, f32, u32, u32, [[u32; 3]; 3], bool);
@@ -1724,7 +1812,7 @@ pub(super) mod initial_history_tests {
     /// negative x keeps its sign in the remainder.
     #[test]
     fn the_moon_s_shadow_matrices_are_iris_to_the_last_bit() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(-556.5, 75.0 + f64::from(1.62f32), 212.5);
         f.sky.sun_angle = f32::from_bits(0x43107d5b);
@@ -1762,7 +1850,7 @@ pub(super) mod initial_history_tests {
     /// (13.5, 69.62, -13.5). The sky angles are vanilla's timeline at those ticks.
     #[test]
     fn the_shadow_matrices_turn_by_iris_s_angle_between_ticks() {
-        let hud = HudBatch::new([1280, 720]);
+        let hud = HudBatch::scratch([1280, 720]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(13.5, 68.0 + f64::from(1.62f32), -13.5);
         let (o, z, one, minus) = (0, 0x80000000, 0x3f800000, 0xbf800000);
@@ -1838,7 +1926,7 @@ pub(super) mod initial_history_tests {
 
     #[test]
     fn first_history_is_current_then_tracks_the_actual_previous_frame() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         let mut u = FrameUniforms::default();
         f.camera = DVec3::new(1024.25, -3.5, 11.75);
@@ -1877,7 +1965,7 @@ pub(super) mod initial_history_tests {
     /// clouds' drift at 0.03 blocks a tick, 5266 ticks in.
     #[test]
     fn cloud_time_is_how_far_the_clouds_drifted() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let drift = crate::clouds::drift(5266, 0.0, 256);
@@ -1891,9 +1979,109 @@ pub(super) mod initial_history_tests {
         assert_eq!(crate::clouds::drift(256 * 400 + 3, 0.25, 256), 3.25);
     }
 
+    /// `bossBattle` (spec 5.2) reaches the pack as the `int` the game classified, and a
+    /// custom uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn boss_battle_is_the_games_int_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            boss_battle: 3,
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(int(&u, index("bossBattle").unwrap()), 3);
+        assert!(Value::i(&[3]).read_as("bossBattle", "int"));
+        assert!(!Value::i(&[3]).read_as("bossBattle", "float"));
+        assert_eq!(zero("bossBattle").map(|v| v.n), Some(1));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.int.battle = bossBattle\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(v[0], 3.0, "the custom uniform after the frame's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+    }
+
+    /// `lightningBoltPosition` (spec 5.2): the last bolt drawn, camera-relative in double
+    /// precision with `w` 1, and all zero when none was drawn.
+    #[test]
+    fn lightning_bolt_position_is_the_last_drawn_bolt_relative_to_the_camera() {
+        let camera = DVec3::new(1000.5, 64.5, -2000.25);
+        let bolt = |at: [f64; 3]| super::super::lightning::Bolt { at, seed: 0 };
+        assert_eq!(lightning_bolt_position(camera, &[]), [0.0; 4]);
+        assert_eq!(
+            lightning_bolt_position(camera, &[bolt([1002.5, 66.5, -1994.25])]),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+        // Several drawn: the last drawn wins, as the renderer draws them in order.
+        assert_eq!(
+            lightning_bolt_position(
+                camera,
+                &[
+                    bolt([0.0, 0.0, 0.0]),
+                    bolt([999.5, 63.5, -2001.25]),
+                    bolt([1002.5, 66.5, -1994.25]),
+                ],
+            ),
+            [2.0, 2.0, 6.0, 1.0]
+        );
+    }
+
+    /// `lightningBoltPosition` reaches the pack as the `vec4` the game computed, and a custom
+    /// uniform reading it resolves instead of reading 0 as an unknown name.
+    #[test]
+    fn lightning_bolt_position_is_the_games_vec4_and_resolves_in_custom_uniforms() {
+        let hud = HudBatch::scratch([800, 450]);
+        let f = frame(&hud);
+        let mut u = FrameUniforms::default();
+        let input = PackInputs {
+            lightning_bolt_position: [2.0, -3.0, 6.0, 1.0],
+            ..Default::default()
+        };
+        u.update(&f, &input, [800, 450]);
+        assert_eq!(
+            float(&u, "lightningBoltPosition")[..4],
+            [2.0, -3.0, 6.0, 1.0]
+        );
+        assert!(Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec4"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "vec3"));
+        assert!(!Value::f(&[2.0, -3.0, 6.0, 1.0]).read_as("lightningBoltPosition", "float"));
+        assert_eq!(zero("lightningBoltPosition").map(|v| v.n), Some(4));
+        let properties = horizon_shaders::Properties::parse(
+            "uniform.vec4.p = lightningBoltPosition\nuniform.float.w = lightningBoltPosition.w\n",
+            &horizon_shaders::Macros::standard(),
+        );
+        let mut custom = horizon_shaders::Custom::parse(&properties);
+        u.eval_custom(&mut custom);
+        assert!(custom.notes.is_empty(), "{:?}", custom.notes);
+        match u.values[NAMES.len()] {
+            Value::F(v) => assert_eq!(&v[..4], &[2.0, -3.0, 6.0, 1.0]),
+            other => panic!("the custom vec4 reads {other:?}"),
+        }
+        match u.values[NAMES.len() + 1] {
+            Value::F(v) => assert_eq!(v[0], 1.0, "the custom uniform after the vec4's"),
+            other => panic!("the custom uniform reads {other:?}"),
+        }
+        // No bolt drawn (the default): all zero, `w` included.
+        u.update(&f, &PackInputs::default(), [800, 450]);
+        assert_eq!(float(&u, "lightningBoltPosition")[..4], [0.0; 4]);
+    }
+
     #[test]
     fn the_dynamic_lights_reach_the_pack_nearest_first() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::new(
+            [800, 450],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let mut f = frame(&hud);
         let lights = [[1.0, 2.0, 3.0, 14.0], [-4.0, 0.5, 6.0, 7.0]];
         f.dynamic_lights = &lights;
@@ -1947,7 +2135,7 @@ pub(super) mod initial_history_tests {
 
     #[test]
     fn environmental_smoothing_starts_at_the_first_inputs_without_resetting_each_frame() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -1972,12 +2160,13 @@ pub(super) mod initial_history_tests {
     #[test]
     #[ignore = "requires a host GPU; run with --ignored --nocapture"]
     fn core_matrix_inputs_render_provider_values() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         eprintln!("Core matrix GPU: {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let hud = HudBatch::new([800, 400]);
+        let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         f.camera = DVec3::new(1024.25, 100.5, -2048.75);
         f.yaw = 180.0;
@@ -2047,14 +2236,15 @@ pub(super) mod initial_history_tests {
     /// `normalMatrix` in a core-profile gbuffers program is the view's rotation; in the
     /// compatibility profile it stays zero (the issue's Iris 1.11.7 probes, #9136).
     #[test]
-    #[ignore = "requires a host GPU; run with --ignored --nocapture"]
+    #[ignore = "daily"]
     fn core_normal_matrix_renders_the_view_rotation() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         eprintln!("Normal matrix GPU: {:?}", adapter.get_info());
         let (device, queue) =
             pollster::block_on(adapter.request_device(&Default::default())).unwrap();
-        let hud = HudBatch::new([800, 400]);
+        let hud = HudBatch::scratch([800, 400]);
         let mut f = frame(&hud);
         // Facing west (-X), level: view space looks down -Z with +X to the right (north).
         f.yaw = 90.0;
@@ -2248,13 +2438,32 @@ pub(super) mod initial_history_tests {
         }
     }
 
+    /// The upscaler's uniforms (#16757): a window 1280×720 at Performance upscaling (ratio 2)
+    /// leaves the world 640×360, and a pack that reads it is given that size to draw at
+    /// (`screenSize`, `fsrScreenSize`), with `fsrRenderScale` 1 — the world is already
+    /// scaled, so the pack's own FSR pass scales nothing.
+    #[test]
+    fn the_upscaler_s_uniforms_tell_the_pack_the_size_it_draws_at() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut u = FrameUniforms::default();
+        u.update(&frame(&hud), &PackInputs::default(), [640, 360]);
+        assert_eq!(float(&u, "screenSize")[..2], [640.0, 360.0]);
+        assert_eq!(float(&u, "fsrScreenSize")[..2], [640.0, 360.0]);
+        assert_eq!(float(&u, "fsrRenderScale")[0], 1.0);
+        // A custom uniform checks their shapes before the first frame, at their sizes (#9086).
+        let shape = |name| zero(name).map(|v| v.n);
+        assert_eq!(shape("screenSize"), Some(2));
+        assert_eq!(shape("fsrScreenSize"), Some(2));
+        assert_eq!(shape("fsrRenderScale"), Some(1));
+    }
+
     /// Iris 1.11.7, read back exactly with a probe pack on a clear day (render distance 12,
     /// cloud range 64): fogStart 0 and fogEnd 1024 (the environmental fog, not the render
     /// distance's 172.8 to 192), fogDensity 0; composite and final programs read alphaTestRef
     /// 0.1, blockEntityId -1, fogMode 0 and fogShape -1.
     #[test]
     fn fog_and_draw_uniforms_outside_a_draw_follow_iris() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         f.fog = Some(crate::fog::FogData {
             color: [0.7, 0.8, 1.0, 1.0],
@@ -2282,7 +2491,7 @@ pub(super) mod initial_history_tests {
     /// and end, a scale of 1 / (end - start), and a density of 0, not 1.
     #[test]
     fn the_compatibility_gl_fog_has_no_density() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut f = frame(&hud);
         f.fog = Some(crate::fog::FogData {
             color: [0.09, 0.24, 0.23, 1.0],
@@ -2304,7 +2513,7 @@ pub(super) mod initial_history_tests {
     /// (cylinder) where composite and final programs read 0 and -1.
     #[test]
     fn programs_that_draw_geometry_read_their_own_fog_and_centre_depth() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut u = FrameUniforms::default();
         u.update(&frame(&hud), &PackInputs::default(), [800, 450]);
         let at = |name, geometry| index_in(name, geometry).unwrap();
@@ -2327,7 +2536,7 @@ pub(super) mod initial_history_tests {
     /// centre depth 0.1 s.
     #[test]
     fn smoothed_uniforms_take_iris_half_lives() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         // A scripted clock: the next frame comes exactly `seconds` after the last, however long
@@ -2377,7 +2586,13 @@ pub(super) mod initial_history_tests {
     /// wetness reaches half the rain in 3 s instead of 60 s.
     #[test]
     fn a_pack_s_half_lives_replace_the_defaults() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::new(
+            [800, 450],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let f = frame(&hud);
         let mut u = FrameUniforms {
             half_lives: [Some(30.0), Some(10.0), None, None],
@@ -2412,7 +2627,7 @@ pub(super) mod initial_history_tests {
     /// the frame is drawn, and smoothed values are at their targets.
     #[test]
     fn a_still_frame_takes_the_world_ticks_as_its_clock() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -2447,7 +2662,7 @@ pub(super) mod initial_history_tests {
     /// A scripted clock's values reach the pack as they are, before STILL's ticks.
     #[test]
     fn a_scripted_clock_comes_before_the_still_ticks() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         for still_ticks in [None, Some(47_811)] {
             let mut u = FrameUniforms::default();
@@ -2481,7 +2696,7 @@ pub(super) mod initial_history_tests {
     /// otherwise put them at their targets.
     #[test]
     fn a_scripted_clock_moves_smoothed_values_by_its_delta() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut input = PackInputs {
@@ -2524,7 +2739,7 @@ pub(super) mod initial_history_tests {
             &horizon_shaders::Macros::standard(),
         );
         let mut custom = horizon_shaders::Custom::parse(&properties);
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let f = frame(&hud);
         let mut u = FrameUniforms::default();
         let mut run = |u: &mut FrameUniforms| -> Vec<[u32; 2]> {
@@ -2587,7 +2802,13 @@ pub(super) mod initial_history_tests {
     /// at their targets, the clock from 0; the atlas size it was given stays.
     #[test]
     fn a_reset_forgets_the_uniforms_history_and_keeps_the_pack_s_settings() {
-        let hud = HudBatch::new([16, 16]);
+        let hud = HudBatch::new(
+            [16, 16],
+            crate::hud::GuiScale {
+                requested: 0,
+                unicode: false,
+            },
+        );
         let mut f = frame(&hud);
         let mut uniforms = FrameUniforms {
             atlas: [256, 128],
@@ -2642,7 +2863,7 @@ pub(super) mod initial_history_tests {
     /// 0.25 in the End), and `playerMood` and `constantMood` both the cave mood.
     #[test]
     fn ambient_light_and_mood_come_from_the_inputs() {
-        let hud = HudBatch::new([800, 450]);
+        let hud = HudBatch::scratch([800, 450]);
         let mut u = FrameUniforms::default();
         let input = PackInputs {
             ambient_light: 0.25,
@@ -2653,6 +2874,46 @@ pub(super) mod initial_history_tests {
         assert_eq!(float(&u, "ambientLight")[0], 0.25);
         assert_eq!(float(&u, "playerMood")[0], 0.0235);
         assert_eq!(float(&u, "constantMood")[0], 0.0235);
+    }
+
+    #[test]
+    fn world_look_gives_the_frames_sun_fog_and_water() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut f = frame(&hud);
+        f.sky.sun_angle = 0.0;
+        f.sky.moon_angle = 180.0;
+        f.underwater = true;
+        f.water_fog = [0.1, 0.2, 0.6];
+        let look = world_look(&f, None);
+        // Noon: the sun straight up, the moon straight down, the sun lights the frame.
+        assert!(
+            look.sun_direction.abs_diff_eq(Vec3::Y, 1e-5),
+            "{:?}",
+            look.sun_direction
+        );
+        assert!(look.moon_direction.abs_diff_eq(-Vec3::Y, 1e-5));
+        assert_eq!(look.light_direction, look.sun_direction);
+        assert_eq!(look.sun_angle, 0.25);
+        let (color, fog) = super::super::fog_uniform(&f);
+        assert_eq!((look.fog_color, look.fog), (color, fog));
+        assert!(look.underwater && !look.shader_pack);
+        assert_eq!(look.water_fog_color, [0.1, 0.2, 0.6]);
+        // A pack's sunPathRotation turns the noon sun toward -Z (north), and says a pack drew.
+        let tilted = world_look(&f, Some((30.0, 180.0)));
+        assert!(tilted.shader_pack);
+        assert!(tilted.sun_direction.z < -0.4 && tilted.sun_direction.y > 0.8);
+        assert!((tilted.sun_direction.length() - 1.0).abs() < 1e-5);
+        // A native pack's own moon (`[sky] moon_period`): its direction, and by night its light.
+        let orbit = world_look(&f, Some((0.0, 90.0)));
+        assert!(
+            orbit
+                .moon_direction
+                .abs_diff_eq(body(90.0, 0.0).normalize(), 1e-5)
+        );
+        assert_eq!(orbit.sun_direction, look.sun_direction);
+        f.sky.sun_angle = 180.0;
+        let night = world_look(&f, Some((0.0, 90.0)));
+        assert_eq!(night.light_direction, night.moon_direction);
     }
 
     pub(in crate::gfx) fn frame(hud: &HudBatch) -> Frame<'_> {
@@ -2674,10 +2935,12 @@ pub(super) mod initial_history_tests {
             sky: crate::environment::Sky::default(),
             distance: 12.0,
             detail_distance: 12.0,
+            world_warp: None,
             depth_far: 1000.0,
             underwater: false,
             cave_culling: false,
             title: true,
+            gui_only: false,
             sky_blocked: false,
             skybox: false,
             end_sky: false,

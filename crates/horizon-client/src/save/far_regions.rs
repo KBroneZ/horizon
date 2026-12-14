@@ -114,6 +114,9 @@ impl SaveDir {
     }
 
     fn far_region_record(&self, x: i32, z: i32) -> Option<NamedTag> {
+        if let Some(backend) = &self.backend {
+            return backend.read_tag("region", x, z).ok()?;
+        }
         let region = (x >> 5, z >> 5);
         let stamp = || {
             let cache = self.regions.lock().ok()?;
@@ -131,7 +134,7 @@ impl SaveDir {
         }
         // The region is being written, or was a moment ago. The writer's own
         // open file is in the gameplay cache, and exact under its lock.
-        read_region_record(&self.root, &self.regions, "region", x, z).ok()?
+        read_region_record(&self.root, &self.regions, None, "region", x, z).ok()?
     }
 }
 
@@ -158,7 +161,7 @@ mod tests {
         }))
     }
     fn write(save: &SaveDir, records: &[((i32, i32), &Record)]) {
-        write_region_records(&save.root, &save.regions, "region", records).unwrap();
+        write_region_records(&save.root, &save.regions, "region", None, records).unwrap();
     }
     /// What a far read finds for the chunk: `(xPos, zPos, version)`.
     fn far(save: &SaveDir, (x, z): (i32, i32)) -> Option<(i64, i64, i64)> {
@@ -188,6 +191,40 @@ mod tests {
         assert_eq!(far(&save, a), None);
         assert_eq!(far(&save, c), Some((5, 5, 1)));
         assert_eq!(far(&save, b), Some((4, 5, 1)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A record the NBT writer refuses (nested past its depth bound) is
+    /// reported, and the valid chunks of its batch are still written.
+    #[test]
+    fn a_record_that_cannot_be_encoded_does_not_drop_its_batch() {
+        let (dir, save) = save_dir("unencodable");
+        let (good, bad, other) = ((3, 5), (4, 5), (5, 5));
+        let mut deep = Tag::compound([("bottom", Tag::Int(1))]);
+        for _ in 0..Limits::saved().max_depth {
+            deep = Tag::compound([("nested", deep)]);
+        }
+        let bad_record = Record::Tag(Arc::new(NamedTag {
+            name: "".into(),
+            tag: Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                ("xPos", Tag::Int(bad.0)),
+                ("zPos", Tag::Int(bad.1)),
+                ("version", Tag::Int(1)),
+                ("block_entities", Tag::List(vec![deep])),
+            ]),
+        }));
+        let batch = [
+            (good, &record(good, 1)),
+            (bad, &bad_record),
+            (other, &record(other, 1)),
+        ];
+        let result = write_region_records(&save.root, &save.regions, "region", None, &batch);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("4,5"), "{message}");
+        assert_eq!(far(&save, good), Some((3, 5, 1)));
+        assert_eq!(far(&save, other), Some((5, 5, 1)));
+        assert_eq!(far(&save, bad), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

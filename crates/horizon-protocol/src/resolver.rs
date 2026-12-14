@@ -19,7 +19,7 @@ pub(crate) fn resolve(host: &str, port: u16) -> Result<Resolved> {
         (host, port)
             .to_socket_addrs()
             .map(|addrs| addrs.collect())
-            .map_err(|e| Error::new(format!("Unknown host {host}: {e}")))
+            .map_err(|e| Error::unknown_host(host, Some(&e)))
     })
 }
 
@@ -180,6 +180,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn literal_address_can_connect_without_dns() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

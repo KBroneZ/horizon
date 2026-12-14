@@ -6,6 +6,10 @@ use crate::registry::BlockStateId;
 use horizon_core::{position::BlockPos, random::RandomSource};
 use std::sync::Arc;
 
+/// `EyeblossomBlock.Type.OPEN` and `CLOSED`'s `particleColor`.
+const EYEBLOSSOM_OPEN_COLOR: u32 = 16_545_810;
+const EYEBLOSSOM_CLOSED_COLOR: u32 = 6_250_335;
+
 /// `BlockScanUtils.findBlocks` order: sections by x, z, y; blocks by y, z, x.
 pub(crate) fn box_scan_order(min: BlockPos, max: BlockPos) -> Vec<BlockPos> {
     let mut out = Vec::new();
@@ -59,11 +63,32 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             pitch,
         });
     }
-    /// `EyeblossomBlock.Type.spawnTransformParticle`: four random draws.
-    fn eyeblossom_particle_draws(&mut self) {
-        for _ in 0..4 {
-            self.random().next_double();
-        }
+    /// `EyeblossomBlock.Type.spawnTransformParticle`: four random draws for a
+    /// lifetime and a velocity, then one trail particle from the block's
+    /// centre towards `start + velocity * lifetime`, coloured by the type the
+    /// block becomes (`open`).
+    fn eyeblossom_particle(&mut self, pos: BlockPos, open: bool) {
+        let lifetime = 0.5 + self.random().next_double();
+        let velocity = [
+            self.random().next_double() - 0.5,
+            self.random().next_double() + 1.0,
+            self.random().next_double() - 0.5,
+        ];
+        let target = [
+            f64::from(pos.x) + 0.5 + velocity[0] * lifetime,
+            f64::from(pos.y) + 0.5 + velocity[1] * lifetime,
+            f64::from(pos.z) + 0.5 + velocity[2] * lifetime,
+        ];
+        self.emit(LevelEvent::TrailParticle {
+            pos,
+            target,
+            color: if open {
+                EYEBLOSSOM_OPEN_COLOR
+            } else {
+                EYEBLOSSOM_CLOSED_COLOR
+            },
+            duration: (20.0 * lifetime) as i32,
+        });
     }
     /// `EyeblossomBlock.tryChangingState`; `long` picks the random-tick sound.
     pub(crate) fn eyeblossom_tick(&mut self, state: BlockStateId, pos: BlockPos, long: bool) {
@@ -84,8 +109,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return;
         };
         self.set_block_and_update(pos, next);
-        self.game_event(pos, "minecraft:block_change");
-        self.eyeblossom_particle_draws();
+        self.game_event_state(pos, "minecraft:block_change", state);
+        self.eyeblossom_particle(pos, !open);
         let min = pos.offset(-3, -2, -3);
         let max = pos.offset(3, 2, 3);
         let block = b.block(state);
@@ -133,7 +158,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return;
         };
         self.set_block_and_update(pos, next);
-        self.eyeblossom_particle_draws();
+        self.eyeblossom_particle(pos, !open);
         let sound = if open {
             "minecraft:block.eyeblossom.close_long"
         } else {
@@ -158,12 +183,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let pitch = 0.9 + self.random().next_float() * 0.2;
         if hatch < 2 {
             self.play(pos, "minecraft:entity.turtle.egg_crack", 0.7, pitch);
-            self.set_block(pos, b.table.set_int(state, b.props.hatch, hatch + 1), 2);
-            self.game_event(pos, "minecraft:block_change");
+            let next = b.table.set_int(state, b.props.hatch, hatch + 1);
+            self.set_block(pos, next, 2);
+            self.game_event_state(pos, "minecraft:block_change", state);
         } else {
             self.play(pos, "minecraft:entity.turtle.egg_hatch", 0.7, pitch);
             self.remove_block(pos, false);
-            self.game_event(pos, "minecraft:block_destroy");
+            self.game_event_state(pos, "minecraft:block_destroy", state);
             for _ in 0..b.table.int(state, b.props.eggs) {
                 self.level_event(2001, pos, state.0 as i32);
             }
@@ -204,8 +230,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         if b.table.bool(state, b.props.waterlogged) {
             if hydration < 3 {
                 self.play(pos, "minecraft:block.dried_ghast.transition", 1.0, 1.0);
-                self.set_block(pos, b.table.set_int(state, key, hydration + 1), 2);
-                self.game_event(pos, "minecraft:block_change");
+                let next = b.table.set_int(state, key, hydration + 1);
+                self.set_block(pos, next, 2);
+                self.game_event_state(pos, "minecraft:block_change", state);
             } else {
                 self.remove_block(pos, false);
                 // The happy ghastling is an entity the caller spawns.
@@ -216,8 +243,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 });
             }
         } else if hydration > 0 {
-            self.set_block(pos, b.table.set_int(state, key, hydration - 1), 2);
-            self.game_event(pos, "minecraft:block_change");
+            let next = b.table.set_int(state, key, hydration - 1);
+            self.set_block(pos, next, 2);
+            self.game_event_state(pos, "minecraft:block_change", state);
         }
     }
     /// `DriedGhastBlock.randomTick`: keep a 5000-tick hydration tick scheduled.
