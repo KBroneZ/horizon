@@ -168,6 +168,12 @@ pub struct DependencyDetails {
     pub version: semver::VersionReq,
     #[serde(default)]
     pub optional: bool,
+    /// Additional Cargo features requested from a native library dependency.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Cargo enables the library's default features unless explicitly disabled.
+    #[serde(default, rename = "default-features")]
+    pub default_features: Option<bool>,
     /// The installation on which this dependency declaration applies.
     #[serde(default = "both_sides")]
     pub side: Side,
@@ -189,6 +195,8 @@ impl Dependency {
             Self::Version(version) => DependencyDetails {
                 version: version.clone(),
                 optional: false,
+                features: Vec::new(),
+                default_features: None,
                 side: Side::Both,
                 reason: None,
                 url: None,
@@ -276,6 +284,10 @@ pub struct Native {
     /// Whether the mod may regenerate the vanilla levels with `RuntimeLevels::reset_vanilla`; default off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub level_reset: bool,
+    /// Whether the mod may start HTTP GETs with `http_get`; default off. It is only half of the permission: the
+    /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub http: bool,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -385,6 +397,11 @@ impl Internal {
 
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with(text, Rules::Current)
+    }
+
+    /// [`Self::parse`] under `under`.
+    pub fn parse_with(text: &str, under: Rules) -> Result<Self, String> {
         let both = || {
             format!(
                 "{MANIFEST}: a mod is [native] or [wasm], not both; only [native] tables \
@@ -475,6 +492,16 @@ impl Manifest {
             let details = dependency.details();
             (id, details.reason, details.url)
         });
+        if m.native.is_none()
+            && let Some((id, _)) = m.dependencies.iter().find(|(_, dependency)| {
+                matches!(dependency, Dependency::Detailed(details)
+                        if !details.features.is_empty() || details.default_features.is_some())
+            })
+        {
+            return Err(format!(
+                "{MANIFEST}: Cargo features for {id} need a [native] mod"
+            ));
+        }
         for (id, reason, url) in rule_notes.chain(dependency_notes) {
             if reason.as_ref().is_some_and(|reason| reason.len() > 512) {
                 return Err(format!("{MANIFEST}: rule for {id}: reason over 512 bytes"));
@@ -504,6 +531,7 @@ impl Manifest {
                 .map(|n| n.mixin.as_slice())
                 .unwrap_or_default(),
             &m.id,
+            under,
         )
         .map_err(|e| format!("{MANIFEST}: {e}"))?;
         loops::Loop::check_all(
@@ -802,6 +830,19 @@ pub(crate) fn part_problem(part: &str) -> Option<&'static str> {
     }
 }
 
+/// Which of this program's rules a manifest is read under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rules {
+    /// A mod written, installed or staged for a new build: every rule.
+    Current,
+    /// A mod already compiled into a native build, read to identify it or to prepare that
+    /// build's launch. A build-input rule added after the build was made (an OVERWRITE mixin's
+    /// fingerprint pin, #20554) is not applied: the build passed its own launcher's rules, and
+    /// its program reads these packages again with its own as it starts
+    /// ([`crate::runtime::Runtime::load`]).
+    Built,
+}
+
 /// A mod as found on disk.
 pub struct Package {
     pub manifest: Manifest,
@@ -863,6 +904,11 @@ impl Package {
 
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_with(path, Rules::Current)
+    }
+
+    /// [`Self::read`] under `rules`.
+    pub fn read_with(path: &Path, rules: Rules) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
@@ -928,10 +974,12 @@ impl Package {
             return Err("archive I/O is unavailable on wasm32".into());
             #[cfg(not(target_arch = "wasm32"))]
             {
-                return Self::read_stream(std::fs::File::open(path).map_err(|e| e.to_string())?);
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+                return Self::read_zip_with(&mut zip, rules);
             }
         };
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
             Ok(file) => {
                 check_folder_file(path, crate::layouts::FILE)?;
@@ -966,6 +1014,15 @@ impl Package {
     /// Read and validate an archive, including all selected source and resource entries.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Self, String> {
+        Self::read_zip_with(zip, Rules::Current)
+    }
+
+    /// [`Self::read_zip`] under `rules`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_zip_with<R: Read + std::io::Seek>(
+        zip: &mut zip::ZipArchive<R>,
+        rules: Rules,
+    ) -> Result<Self, String> {
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
@@ -1046,7 +1103,7 @@ impl Package {
         if toml.len() as u64 > MAX_MANIFEST {
             return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
         }
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = Self::from_parts(&toml, rules, icon, has_cargo, has_source, has_wasm)?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1119,12 +1176,13 @@ impl Package {
 
     fn from_parts(
         text: &str,
+        rules: Rules,
         icon: Option<crate::icon::Icon>,
         has_cargo: bool,
         has_source: bool,
         has_wasm: bool,
     ) -> Result<Self, String> {
-        let manifest = Manifest::parse(text)?;
+        let manifest = Manifest::parse_with(text, rules)?;
         let package = Package {
             manifest,
             icon,

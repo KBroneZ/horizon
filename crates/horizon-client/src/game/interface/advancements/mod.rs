@@ -12,6 +12,7 @@ use horizon_client::{
     advancements::{self as adv, EntityView, Frame, ItemView, Progress, Tree},
     hud::{HudBatch, rgba},
     items::ItemStack,
+    mobs::Who,
     text::{self, Style, Text},
     toasts::Slide,
 };
@@ -128,6 +129,84 @@ pub(super) struct TravelMarks {
     pub(super) effects: Vec<(&'static str, i32)>,
     /// `PlayerEffects::changes` as the last tick saw it.
     pub(super) effect_changes: u32,
+    /// `nether` and `blast` were read from the player's saved compound
+    /// ([`TravelMarks::restore`]).
+    restored: bool,
+}
+/// The keys `ServerPlayer.addAdditionalSaveData` stores `enteredNetherPosition`
+/// and `currentExplosionImpactPos` under.
+const ENTERED_NETHER_KEY: &str = "entered_nether_pos";
+const EXPLOSION_IMPACT_KEY: &str = "last_explosion_impact_pos";
+impl TravelMarks {
+    /// `ServerPlayer.readAdditionalSaveData`: `entered_nether_pos` and
+    /// `last_explosion_impact_pos` (`Vec3.CODEC`, read `orElse(null)`) from the
+    /// player's saved compound, once per player. The blast's cause is not
+    /// saved, so a restored one has none.
+    pub(super) fn restore(&mut self, saved: Option<&horizon_core::nbt::Tag>) {
+        if std::mem::replace(&mut self.restored, true) {
+            return;
+        }
+        let read = |key: &str| saved.and_then(|p| p.get(key)).and_then(read_vec3);
+        self.nether = read(ENTERED_NETHER_KEY);
+        self.blast = read(EXPLOSION_IMPACT_KEY).map(|at| (at, None));
+    }
+    /// `ServerPlayer.addAdditionalSaveData`: `storeNullable` of both positions
+    /// into the compound the player's file is written from; a position that is
+    /// gone drops its key. Marks never restored leave the compound as it is.
+    pub(super) fn store(&self, saved: &mut Option<horizon_core::nbt::Tag>) {
+        if !self.restored {
+            return;
+        }
+        store_vec3(saved, ENTERED_NETHER_KEY, self.nether);
+        store_vec3(
+            saved,
+            EXPLOSION_IMPACT_KEY,
+            self.blast.as_ref().map(|b| b.0),
+        );
+    }
+}
+/// `Vec3.CODEC`: a list of exactly three numbers.
+fn read_vec3(tag: &horizon_core::nbt::Tag) -> Option<[f64; 3]> {
+    use horizon_core::nbt::Tag;
+    let Tag::List(list) = tag else {
+        return None;
+    };
+    let [x, y, z] = list.as_slice() else {
+        return None;
+    };
+    let number = |t: &Tag| match *t {
+        Tag::Byte(v) => Some(f64::from(v)),
+        Tag::Short(v) => Some(f64::from(v)),
+        Tag::Int(v) => Some(f64::from(v)),
+        Tag::Long(v) => Some(v as f64),
+        Tag::Float(bits) => Some(f64::from(f32::from_bits(bits))),
+        Tag::Double(bits) => Some(f64::from_bits(bits)),
+        _ => None,
+    };
+    Some([number(x)?, number(y)?, number(z)?])
+}
+/// `storeNullable(key, Vec3.CODEC, at)`: three doubles (`DoubleTag.valueOf`
+/// saves -0.0 as 0.0), or no key. An unchanged position is not rewritten.
+fn store_vec3(saved: &mut Option<horizon_core::nbt::Tag>, key: &str, at: Option<[f64; 3]>) {
+    use horizon_core::nbt::Tag;
+    let Some(at) = at else {
+        if let Some(Tag::Compound(map)) = saved {
+            map.remove(&key.into());
+        }
+        return;
+    };
+    let bits = at.map(|v| if v == 0.0 { 0 } else { v.to_bits() });
+    let current = saved.as_ref().and_then(|p| p.get(key));
+    if let Some(Tag::List(list)) = current
+        && list.len() == 3
+        && list.iter().zip(bits).all(|(t, b)| *t == Tag::Double(b))
+    {
+        return;
+    }
+    let extra = saved.get_or_insert_with(|| Tag::Compound(Default::default()));
+    if let Tag::Compound(map) = extra {
+        map.insert(key.into(), Tag::List(bits.map(Tag::Double).to_vec()));
+    }
 }
 #[derive(Default)]
 pub(super) struct AdvState {
@@ -181,6 +260,26 @@ struct View<'a, 'g>(&'a Game<'g>);
 impl adv::World for View<'_, '_> {
     fn predicate(&self, id: &str) -> Option<&Value> {
         self.0.fns.store.predicates.get(id)
+    }
+    /// The entity a relation names (`TargetedEntityPredicate`): the local
+    /// player with every fact a player predicate may read, or a live mob by
+    /// id. The view names its own target rather than expanding it, so a
+    /// target pair that points at each other cannot recurse.
+    fn entity_view(&self, who: Who) -> Option<EntityView> {
+        use super::commands::Target;
+        match who {
+            Who::Player => self
+                .0
+                .player
+                .as_ref()
+                .map(|_| self.0.entity_view_asking(Target::Player, adv::FactsAsked::ALL)),
+            Who::Mob(id) => self
+                .0
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| self.0.mob_entity(m)),
+        }
     }
     fn dimension(&self) -> &str {
         self.0.dim.id()
@@ -254,7 +353,7 @@ impl adv::World for View<'_, '_> {
     }
     /// `CampfireBlock.isSmokeyPos`: share the beehive smoke test.
     fn smokey(&self, p: [i32; 3]) -> bool {
-        horizon_client::beehive::smokey(&self.0.mob_world_base(&[]), p)
+        self.0.smokey_at(p)
     }
     fn block_entity_nbt(&self, p: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
         self.0.block_entity_nbt(p)
@@ -462,10 +561,72 @@ pub(super) fn item_view(s: &ItemStack) -> ItemView {
             .iter()
             .map(|(id, l)| (id.to_string(), *l))
             .collect(),
+        stored_enchantments: s
+            .stored_enchantments()
+            .iter()
+            .map(|(id, l)| (id.to_string(), *l))
+            .collect(),
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
-        custom_data: None,
+        custom_data: Some(horizon_core::nbt::Tag::Compound(
+            s.custom_data().cloned().unwrap_or_default(),
+        )),
+        components: horizon_client::item_data::components_tag(s.damage, s.data()),
     }
+}
+/// An item in a numbered slot, with the stack's custom data so
+/// `ItemPredicate`'s `custom_data` tests as it does on mob equipment.
+pub(super) fn slot_item_view(s: &ItemStack) -> ItemView {
+    let mut view = item_view(s);
+    view.custom_data = Some(horizon_core::nbt::Tag::Compound(
+        s.custom_data().cloned().unwrap_or_default(),
+    ));
+    view
+}
+/// `ItemStack.EMPTY` as predicates see it: item `minecraft:air`, count 0.
+pub(super) fn empty_item_view() -> ItemView {
+    ItemView {
+        id: "minecraft:air".into(),
+        ..Default::default()
+    }
+}
+/// `Player.getSlot` for the slots this view can supply: the main inventory
+/// (0..36), the equipment slots (98, 99, 100..103, 105, 106), the carried
+/// stack (499) and the inventory menu's 2x2 crafting grid (500..504). The
+/// ender chest (200..227) and an open table's 3x3 grid are not projected.
+pub(super) fn player_slot_map(
+    inventory: &[Option<ItemStack>],
+    selected: usize,
+    armor: &[Option<ItemStack>; 4],
+    offhand: &Option<ItemStack>,
+    carried: &Option<ItemStack>,
+    craft_grid: &[Option<ItemStack>],
+    craft_size: usize,
+) -> BTreeMap<i32, ItemView> {
+    let mut slots = BTreeMap::new();
+    let empty = empty_item_view;
+    for (i, stack) in inventory.iter().take(36).enumerate() {
+        slots.insert(i as i32, stack.as_ref().map_or_else(empty, slot_item_view));
+    }
+    let held = inventory.get(selected).and_then(Option::as_ref);
+    let mut put = |id: i32, stack: Option<&ItemStack>| {
+        slots.insert(id, stack.map_or_else(empty, slot_item_view));
+    };
+    put(98, held);
+    put(99, offhand.as_ref());
+    put(100, armor[3].as_ref());
+    put(101, armor[2].as_ref());
+    put(102, armor[1].as_ref());
+    put(103, armor[0].as_ref());
+    put(105, None);
+    put(106, None);
+    put(499, carried.as_ref());
+    if craft_size == 2 {
+        for i in 0..4 {
+            put(500 + i, craft_grid.get(i as usize).and_then(Option::as_ref));
+        }
+    }
+    slots
 }
 impl Game<'_> {
     fn adv_path(&self) -> Option<std::path::PathBuf> {
@@ -536,6 +697,10 @@ impl Game<'_> {
             Some(tables) => tables.conditions.clone(),
             None => horizon_world::conditions::LoadConditions::vanilla(),
         };
+        let filters = match &self.world_tables {
+            Some(tables) => tables.filters.clone(),
+            None => super::functions::pack_filters(stack),
+        };
         self.adv.pending_tree = std::thread::Builder::new()
             .name("horizon-advancements".into())
             .spawn(move || {
@@ -544,6 +709,7 @@ impl Game<'_> {
                     &horizon_world::loot::PackOverlay {
                         conditions: &conditions,
                         files: &files,
+                        hidden: &filters,
                     },
                 )
             })
@@ -557,8 +723,7 @@ impl Game<'_> {
         self.advancement_tree();
         let progress = self
             .adv_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|p| super::stats::read_advancements_json(&p))
             .map(|v| Progress::from_json(&v))
             .unwrap_or_default();
         // The known recipes are the player's own (`recipeBook`), not the
@@ -589,7 +754,7 @@ impl Game<'_> {
     /// The predicate view of a command target.
     pub(super) fn entity_view_of(&self, t: super::commands::Target) -> EntityView {
         use super::commands::Target;
-        match t {
+        let mut view = match t {
             Target::Player => self.player_entity(),
             Target::Mob(id) => self
                 .mobs
@@ -606,6 +771,8 @@ impl Game<'_> {
                     position: g.position,
                     sneaking: g.sneaking,
                     input_sneak: g.input & 32 != 0,
+                    fall_flying: g.fall_flying,
+                    tick_count: Some(g.ticks as i32),
                     team: self
                         .score
                         .board
@@ -628,7 +795,10 @@ impl Game<'_> {
                 position: self.target_position(other).unwrap_or_default(),
                 ..EntityView::default()
             },
-        }
+        };
+        view.entity_tags = Some(self.tags_of(t).into_iter().collect());
+        view.custom_data = self.custom_data_of(t);
+        view
     }
     /// A `ContextAwarePredicate` for `this` at `origin`.
     pub(super) fn conditions_hold(
@@ -673,7 +843,7 @@ impl Game<'_> {
     }
     /// The player as a command's predicates see it: with what it looks at.
     pub(super) fn player_entity(&self) -> EntityView {
-        self.player_entity_looking(true)
+        self.player_entity_looking(true, true)
     }
     /// [`Self::entity_view_of`] for testing `predicate` (a predicate, a list
     /// of conditions or an item modifier): the player with the level,
@@ -743,7 +913,10 @@ impl Game<'_> {
     /// without the player's compound (building it needs `&mut self`).
     pub(super) fn player_entity_for_any(&self, triggers: &[&str]) -> EntityView {
         let tree = &self.adv.tree;
-        let mut me = self.player_entity_looking(triggers.iter().any(|t| tree.may_look(t)));
+        let mut me = self.player_entity_looking(
+            triggers.iter().any(|t| tree.may_look(t)),
+            triggers.iter().any(|t| tree.may_test_slots(t)),
+        );
         let asked = (triggers.iter()).fold(adv::FactsAsked::default(), |all, t| {
             all.or(tree.player_facts_asked(t))
         });
@@ -770,8 +943,9 @@ impl Game<'_> {
                 .then(|| self.level.recipe_book.recipes.clone()),
         }
     }
-    /// The player as predicates see it, with what it looks at when `looking`.
-    pub(super) fn player_entity_looking(&self, looking: bool) -> EntityView {
+    /// The player as predicates see it, with what it looks at when `looking`
+    /// and its numbered slots when a criterion may ask.
+    pub(super) fn player_entity_looking(&self, looking: bool, slots_asked: bool) -> EntityView {
         let Some(p) = self.player.as_ref() else {
             return EntityView::default();
         };
@@ -793,6 +967,17 @@ impl Game<'_> {
                         .map(|b| Box::new(self.boat_entity(b)))
                 })
         });
+        let slots = slots_asked.then(|| {
+            player_slot_map(
+                &self.inventory,
+                self.selected,
+                &self.armor,
+                &self.offhand,
+                &self.carried,
+                &self.craft_grid,
+                self.craft_size,
+            )
+        });
         EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
@@ -805,20 +990,34 @@ impl Game<'_> {
             swimming: p.pose == horizon_client::pose::Pose::Swimming,
             flying: p.flying,
             on_ground: p.ground.on_ground,
+            supporting_block: p.ground.supporting_block.map(|b| [b.x, b.y, b.z]),
+            in_water: p.fluids.was_touching_water,
+            fall_flying: p.fall_flying,
+            tick_count: Some(p.health.tick_count),
             equipment: eq,
+            slots: slots.unwrap_or_default(),
             vehicle,
             effects: self
                 .potions
                 .effects
                 .list
                 .iter()
-                .map(|e| {
-                    let id = horizon_client::brewing::namespaced(e.id);
-                    (id.to_owned(), e.amplifier, e.duration)
+                .map(|e| adv::EffectView {
+                    id: horizon_client::brewing::namespaced(e.id).to_owned(),
+                    amplifier: e.amplifier,
+                    duration: e.duration,
+                    ambient: e.ambient,
+                    visible: e.visible,
                 })
                 .collect(),
             gamemode: Some(self.mode.name().to_owned()),
             team: self.player_team().map(|t| t.name.clone()),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Player)
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Player),
             // Vanilla looks for it inside PlayerPredicate.matches whatever the
             // trigger; skipped for a trigger whose criteria can't ask.
             looking_at: looking
@@ -833,7 +1032,14 @@ impl Game<'_> {
         Some(EntityView {
             kind: "minecraft:player".into(),
             position: [p.position.x, p.position.y, p.position.z],
+            supporting_block: p.ground.supporting_block.map(|b| [b.x, b.y, b.z]),
             gamemode: Some(self.mode.name().to_owned()),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Player)
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Player),
             ..Default::default()
         })
     }
@@ -851,6 +1057,12 @@ impl Game<'_> {
                 .map(|m| self.mob_entity(m))
                 .chain(self.rider_entity(b.id))
                 .collect(),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Boat(b.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Boat(b.id)),
             ..Default::default()
         }
     }
@@ -861,6 +1073,14 @@ impl Game<'_> {
             position: [e.position.x, e.position.y, e.position.z],
             on_ground: e.on_ground,
             on_fire: e.fire_ticks > 0,
+            in_water: e.was_touching_water,
+            tick_count: Some(e.ticks as i32),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Item(e.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Item(e.id)),
             ..Default::default()
         }
     }
@@ -895,6 +1115,24 @@ impl Game<'_> {
                 view.custom_data = Some(horizon_core::nbt::Tag::Compound(data));
             }
         }
+        // `LivingEntity.getSlot`: the hands, armour, body and saddle. The
+        // view has all of them, so an empty one still counts as a real slot.
+        let mut slots = BTreeMap::new();
+        for (id, view) in [
+            (98, &equipment[0]),
+            (99, &equipment[1]),
+            (100, &equipment[5]),
+            (101, &equipment[4]),
+            (102, &equipment[3]),
+            (103, &equipment[2]),
+            (105, &equipment[6]),
+        ] {
+            slots.insert(id, view.clone().unwrap_or_else(empty_item_view));
+        }
+        slots.insert(
+            106,
+            slot(m.extra.slot_id(horizon_items::equipment::SADDLE)).unwrap_or_else(empty_item_view),
+        );
 
         let passengers: Vec<EntityView> = self
             .mobs
@@ -935,24 +1173,69 @@ impl Game<'_> {
             on_fire: m.fire_ticks > 0,
             baby: m.is_baby(),
             on_ground: m.on_ground,
+            supporting_block: m.supporting,
+            in_water: m.fluids.in_water,
+            fall_flying: m.extra.fall_flying,
+            tick_count: Some(m.age as i32),
             equipment,
+            slots,
             // LivingEntity.getActiveEffectsMap supplies the active predicate instances.
             effects: m
                 .extra
                 .effects
                 .iter()
-                .map(|effect| {
-                    let (id, duration, amplifier) = (effect.id, effect.duration, effect.amplifier);
-                    let id = horizon_client::brewing::namespaced(id);
-                    (id.to_owned(), amplifier, duration)
+                .map(|effect| adv::EffectView {
+                    id: horizon_client::brewing::namespaced(effect.id).to_owned(),
+                    amplifier: effect.amplifier,
+                    duration: effect.duration,
+                    ambient: m.extra.ambient_effects.contains(&effect.id),
+                    visible: !m.extra.hidden_effects.contains(&effect.id),
                 })
                 .collect(),
+            sheep_sheared: (m.species() == horizon_client::mobs::Species::Sheep)
+                .then_some(m.extra.sheared),
+            // `AbstractCubeMob.getSize`; 0 is this codebase's "not sized"
+            // sentinel, so an unknown size fails instead of inventing one.
+            cube_size: (m.extra.size > 0
+                && matches!(
+                    m.species(),
+                    horizon_client::mobs::Species::Slime
+                        | horizon_client::mobs::Species::MagmaCube
+                        | horizon_client::mobs::Species::SulfurCube
+                ))
+            .then_some(m.extra.size),
+            raider: horizon_client::mobs::raider::is_raider(m.species()).then(|| adv::RaiderView {
+                has_raid: horizon_client::mobs::raider::in_raid(m)
+                    || horizon_client::mobs::raider::state(m).is_some_and(|s| s.raided),
+                is_captain: horizon_client::mobs::raider::is_captain(m),
+            }),
+            // `Villager.getVillagerData().type()` (also ZombieVillager's
+            // implicit `minecraft:villager/variant` component).
+            variant: matches!(
+                m.species(),
+                horizon_client::mobs::Species::Villager
+                    | horizon_client::mobs::Species::ZombieVillager
+            )
+            .then(|| {
+                let table = horizon_client::mobs::render::VILLAGER_TYPES;
+                format!(
+                    "minecraft:{}",
+                    table[m.extra.variant as usize % table.len()]
+                )
+            }),
             components: horizon_client::mobs::finalize::variant_component(m)
                 .map(|(id, value)| (id.to_owned(), value))
                 .into_iter()
                 .collect(),
+            entity_tags: Some(
+                self.tags_of(super::commands::Target::Mob(m.id))
+                    .into_iter()
+                    .collect(),
+            ),
+            custom_data: self.custom_data_of(super::commands::Target::Mob(m.id)),
             custom_name: m.custom_name_text.as_ref().map(Text::component),
             passengers,
+            targeted_entity: m.ai.target,
             nbt,
             team: self.mob_team_of(m).map(|t| t.name.clone()),
             ..Default::default()
@@ -1377,15 +1660,24 @@ impl Game<'_> {
             .recipe_book
             .add_recipes(&world_stations!(self).recipe_index, &rewards);
         for table in &a.rewards.loot {
-            let items = world_items!(self).loot_table(table, false, None, &mut self.world.random);
+            let items = self.roll_advancement_loot(table);
             for s in items {
                 // Inventory.add returns false when anything is left, and
                 // AdvancementRewards then drops that remainder with no
                 // pickup sound. A stack the inventory takes whole plays
                 // entity.item.pickup at the player's feet.
                 if let Some(rest) = self.add_stack_to_inventory(s) {
-                    if let Some(eye) = self.eye_position() {
-                        self.spawn_item(rest, eye, [0.0; 3], 0);
+                    // `player.drop(rest, false)`: the main hand swings and
+                    // the stack leaves from the eyes along the view, then
+                    // `setNoPickUpDelay` and `setTarget(player.getUUID())`
+                    // restrict it to the rewarded player.
+                    let target = self.acting_player_uuid();
+                    if let Some(id) = self.drop_stack_from_eyes(rest, false)
+                        && let Some(item) =
+                            self.dropped.iter_mut().rev().find(|d| d.id == id)
+                    {
+                        item.pickup_delay = 0;
+                        item.target = Some(target);
                     }
                 } else {
                     self.advancement_pickup_sound();
@@ -1396,6 +1688,44 @@ impl Game<'_> {
             self.run_advancement_reward_function(function);
         }
         unlocked
+    }
+    /// `AdvancementRewards.grant`'s loot roll: `LootParams` with
+    /// THIS_ENTITY the player and ORIGIN the player's position, on the
+    /// player's level (`LootContextParamSets.ADVANCEMENT_REWARD`), so a
+    /// reward table's location and entity conditions read the player, as
+    /// the predicate-check path already does.
+    fn roll_advancement_loot(&mut self, table: &str) -> Vec<ItemStack> {
+        let Some(at) = self
+            .player
+            .as_ref()
+            .map(|p| [p.position.x, p.position.y, p.position.z])
+        else {
+            return world_items!(self).loot_table(table, false, None, &mut self.world.random);
+        };
+        let place = self.loot_place_at(at, None);
+        let this = self.killer_loot_entity(None);
+        let data = horizon_client::structure_blocks::loot_data(
+            &self.options.resources,
+            &self.pack_files(),
+            self.res.item_defaults(),
+        );
+        let items = world_items!(self);
+        let random = &mut self.world.random;
+        match data {
+            Some(data) => {
+                let matcher = |p: &Value, e: &horizon_world::loot::LootEntity| {
+                    data.entity_matches(p, Some(e))
+                };
+                horizon_world::loot::with_native_loot_place(place, || {
+                    items.loot_table_with_target(table, false, None, &this, &matcher, random)
+                })
+            }
+            None => horizon_world::loot::with_native_loot_place(place, || {
+                items
+                    .roll_loot_table(table, None, true, random)
+                    .unwrap_or_default()
+            }),
+        }
     }
     /// `InventoryChangeTrigger`, checked when the inventory changes.
     pub(super) fn check_inventory_trigger(&mut self) {
@@ -1579,7 +1909,8 @@ impl Game<'_> {
                 candidates.clear();
                 for (pos, &(ai, ci)) in list.iter().enumerate() {
                     let a = &tree.list[ai];
-                    if self.adv.progress.done(a) || self.adv.progress.has(&a.id, &a.criteria[ci].name)
+                    if self.adv.progress.done(a)
+                        || self.adv.progress.has(&a.id, &a.criteria[ci].name)
                     {
                         continue;
                     }
@@ -2168,17 +2499,31 @@ impl Game<'_> {
         });
     }
     /// `FishingRodHookedTrigger`: the rod, what the hook is in (or the hook)
-    /// and the items it caught.
+    /// and the items it caught. `hooked_stack` is the stack of a hooked
+    /// `ItemEntity`: `TriggerInstance.matches` tests `item` against it as
+    /// well as against the caught items.
     pub(super) fn trigger_fishing_rod_hooked(
         &mut self,
         rod: &ItemStack,
         hooked: &EntityView,
+        hooked_stack: Option<&ItemStack>,
         items: &[ItemStack],
     ) {
         let me = self.player_entity_for("minecraft:fishing_rod_hooked");
         let rod = item_view(rod);
         let hooked = hooked.clone();
-        let items: Vec<ItemView> = items.iter().map(item_view).collect();
+        // `custom_data` projected: an empty compound is the actual absence, so
+        // a `minecraft:custom_data` requirement fails on a stack without it.
+        let items: Vec<ItemView> = hooked_stack
+            .into_iter()
+            .chain(items)
+            .map(|stack| ItemView {
+                custom_data: Some(horizon_core::nbt::Tag::Compound(
+                    stack.custom_data().cloned().unwrap_or_default(),
+                )),
+                ..item_view(stack)
+            })
+            .collect();
         self.trigger("minecraft:fishing_rod_hooked", move |c, w| {
             let pctx = adv::Entities {
                 this: Some(&me),
@@ -2607,7 +2952,7 @@ impl Game<'_> {
             }
         }
     }
-    /// The slots held by shown advancement, recipe, pack and narrator toasts,
+    /// The slots held by shown advancement, recipe, pack, narrator and insecure-chat toasts,
     /// as bits.
     pub(super) fn toast_slots_used(&self) -> u32 {
         let packs = self.server_packs.toast_slots();
@@ -2617,6 +2962,7 @@ impl Game<'_> {
             .filter_map(|t| t.slot)
             .chain(packs)
             .chain(self.narrator_toast.as_ref().and_then(|t| t.slot))
+            .chain(self.insecure_chat.toast.as_ref().and_then(|t| t.slot))
             .fold(self.tutorial_toast_slots(), |used, slot| used | 1 << slot)
     }
     pub(super) fn add_advancement_toast(&mut self, mut toast: Toast) {
@@ -2961,6 +3307,62 @@ mod tests {
         std::fs::remove_dir_all(scratch).unwrap();
     }
 
+    /// `AdvancementRewards.grant` with a full inventory: the remainder
+    /// leaves by `player.drop(rest, false)` (main-hand swing, from the
+    /// eyes along the view over `eyeY - 0.3`, the player's own random),
+    /// then `setNoPickUpDelay` and `setTarget(player.getUUID())`.
+    #[test]
+    #[ignore = "daily"]
+    fn reward_loot_remainder_drops_targeted_at_the_eyes_with_view_motion() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let at = Vec3::new(8.5, 64.0, 8.5);
+            game.player =
+                Some(horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap());
+            game.yaw = 90.0;
+            game.pitch = 0.0;
+            for slot in &mut game.inventory {
+                *slot = Some(ItemStack::new("minecraft:stone", 64));
+            }
+            game.offhand = Some(ItemStack::new("minecraft:stone", 64));
+            let uuid = game.acting_player_uuid();
+            let eye = game.eye_position().unwrap();
+            let mut random = game.player.as_ref().unwrap().random.clone();
+            let velocity = horizon_client::entities::drop_motion(
+                &mut random,
+                game.yaw,
+                game.pitch,
+                false,
+            );
+            let before = game.dropped.len();
+            let advancement = adv::Advancement {
+                id: "test:reward_loot".to_owned(),
+                parent: None,
+                display: None,
+                criteria: vec![],
+                requirements: vec![],
+                rewards: adv::Rewards {
+                    loot: vec!["minecraft:gameplay/cat_morning_gift".to_owned()],
+                    ..adv::Rewards::default()
+                },
+            };
+            game.grant_rewards(&advancement);
+            assert_eq!(game.dropped.len(), before + 1, "the remainder drops");
+            let item = game.dropped.iter().last().unwrap();
+            assert_eq!(item.target, Some(uuid), "only the rewarded player");
+            assert_eq!(item.pickup_delay, 0, "setNoPickUpDelay");
+            assert_eq!(
+                [item.position.x, item.position.y, item.position.z],
+                [eye[0], eye[1] - f64::from(0.3f32), eye[2]],
+                "eyeY - 0.3"
+            );
+            assert_eq!(
+                [item.velocity.x, item.velocity.y, item.velocity.z],
+                velocity,
+                "the view motion from the player's random"
+            );
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn toast_admission_cancels_edits_and_preserves_queue_behavior() {
@@ -3204,7 +3606,13 @@ mod tests {
         );
         assert_eq!(
             game.entity_view_of(Target::Mob(32300)).effects,
-            vec![("minecraft:speed".to_owned(), 2, -1)]
+            vec![adv::EffectView {
+                id: "minecraft:speed".into(),
+                amplifier: 2,
+                duration: -1,
+                ambient: false,
+                visible: false,
+            }]
         );
         assert!(matches(&game, 32300, speed_two));
         assert!(!matches(
@@ -4009,4 +4417,144 @@ pub(super) fn inventory_slots(
     slots.extend(armor.iter().rev().cloned());
     slots.push(offhand.clone());
     slots
+}
+
+#[cfg(test)]
+mod slots_tests {
+    use super::*;
+
+    /// `Player.getSlot`'s slots this view supplies: the inventory in its
+    /// vanilla ids, the hands and armour, the cursor and the 2x2 grid.
+    #[test]
+    fn player_slots_project_inventory_equipment_and_menu_slots() {
+        let mut inventory = vec![None; 36];
+        inventory[0] = Some(ItemStack::new("minecraft:bread", 2));
+        inventory[9] = Some(ItemStack::new("minecraft:diamond", 1));
+        let mut armor = [None, None, None, None];
+        armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+        armor[3] = Some(ItemStack::new("minecraft:iron_boots", 1));
+        let offhand = Some(ItemStack::new("minecraft:torch", 3));
+        let carried = Some(ItemStack::new("minecraft:stick", 1));
+        let mut craft = vec![None; 9];
+        craft[0] = Some(ItemStack::new("minecraft:oak_planks", 4));
+
+        let slots = player_slot_map(&inventory, 0, &armor, &offhand, &carried, &craft, 2);
+
+        assert_eq!(slots[&0].id, "minecraft:bread");
+        assert_eq!(slots[&9].id, "minecraft:diamond");
+        assert_eq!(slots[&98].id, "minecraft:bread");
+        assert_eq!(slots[&99].id, "minecraft:torch");
+        assert_eq!(slots[&100].id, "minecraft:iron_boots");
+        assert_eq!(slots[&101].id, "minecraft:air");
+        assert_eq!(slots[&103].id, "minecraft:iron_helmet");
+        assert_eq!(slots[&105].id, "minecraft:air");
+        assert_eq!(slots[&106].id, "minecraft:air");
+        assert_eq!(slots[&499].id, "minecraft:stick");
+        assert_eq!(slots[&500].id, "minecraft:oak_planks");
+        assert!(
+            !slots.contains_key(&200),
+            "the ender chest is not projected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod item_predicate_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct Nowhere;
+    impl adv::World for Nowhere {
+        fn dimension(&self) -> &str {
+            "minecraft:overworld"
+        }
+        fn weather(&self) -> (bool, bool) {
+            (false, false)
+        }
+        fn biome(&self, _: [i32; 3]) -> String {
+            String::new()
+        }
+        fn structures(&self, _: [i32; 3]) -> Vec<String> {
+            Vec::new()
+        }
+        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
+            ("minecraft:air".into(), BTreeMap::new())
+        }
+        fn fluid(&self, _: [i32; 3]) -> Option<String> {
+            None
+        }
+        fn can_see_sky(&self, _: [i32; 3]) -> bool {
+            true
+        }
+        fn light(&self, _: [i32; 3]) -> i32 {
+            15
+        }
+        fn smokey(&self, _: [i32; 3]) -> bool {
+            false
+        }
+        fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+    fn stack(id: &str, components: &[(&str, serde_json::Value)]) -> ItemStack {
+        let mut s = ItemStack::new(id, 1);
+        for (k, v) in components {
+            s.data_mut()
+                .set_loot_component(k, &Some(horizon_client::scoreboard::json_to_tag(v)));
+        }
+        s
+    }
+    fn matches(predicate: &serde_json::Value, s: &ItemStack) -> bool {
+        adv::item(predicate, &item_view(s), &Nowhere)
+    }
+
+    /// `ItemPredicate.test` checks every part it reads: exact `components`
+    /// (`DataComponentExactPredicate`), `custom_data` given as an object
+    /// (`NbtPredicate` reads SNBT text or a structured tag) and
+    /// `stored_enchantments`. Skipping one let a plain stick pass the
+    /// Dungeons and Taverns chart and enchanted-book checks.
+    #[test]
+    fn item_predicates_read_components_custom_data_and_stored_enchantments() {
+        let chart = json!({
+            "components": {"minecraft:custom_model_data": {"strings": ["dnt:chart"]}},
+            "predicates": {"minecraft:custom_data": {"dnt_chart_bundle": false}}
+        });
+        let model = (
+            "minecraft:custom_model_data",
+            json!({"strings": ["dnt:chart"]}),
+        );
+        let map = |bundle: bool| {
+            stack(
+                "minecraft:filled_map",
+                &[
+                    model.clone(),
+                    ("minecraft:custom_data", json!({"dnt_chart_bundle": bundle})),
+                ],
+            )
+        };
+        assert!(matches(&chart, &map(false)));
+        assert!(!matches(&chart, &map(true)));
+        assert!(!matches(
+            &chart,
+            &stack("minecraft:filled_map", std::slice::from_ref(&model))
+        ));
+        assert!(!matches(&chart, &stack("minecraft:stick", &[])));
+
+        let stored = json!({"predicates": {"minecraft:stored_enchantments": [
+            {"enchantments": "minecraft:sharpness", "levels": {"min": 1, "max": 5}}
+        ]}});
+        let levels = json!({"minecraft:sharpness": 2});
+        let book = stack(
+            "minecraft:enchanted_book",
+            &[("minecraft:stored_enchantments", levels.clone())],
+        );
+        let sword = stack(
+            "minecraft:iron_sword",
+            &[("minecraft:enchantments", levels)],
+        );
+        assert!(matches(&stored, &book));
+        assert!(!matches(&stored, &sword));
+        assert!(!matches(&stored, &stack("minecraft:stick", &[])));
+    }
 }

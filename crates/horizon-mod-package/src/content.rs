@@ -506,6 +506,8 @@ struct BlockFile {
     sign_text_glow: Option<bool>,
     #[serde(default)]
     base_block: Option<String>,
+    #[serde(default)]
+    scaffolding_collision: bool,
     #[serde(default = "yes")]
     item: bool,
     #[serde(default)]
@@ -517,6 +519,8 @@ struct BlockFile {
     pick_item: Option<String>,
     #[serde(default)]
     components: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    menu: Option<String>,
 }
 fn yes() -> bool {
     true
@@ -567,6 +571,10 @@ pub struct Block {
     pub pick_item: Option<String>,
     /// Its item's component patch, as an [`Item`]'s.
     pub components: BTreeMap<String, serde_json::Value>,
+    /// The `menu/` type right-clicking the block opens, holding its slots in
+    /// its block entity (`ModBlockEntity`). One of this mod's own, checked
+    /// when the content loads; the block is a container of that many slots.
+    pub menu: Option<String>,
     /// A connecting block (template `minecraft:chorus_plant`, a `PipeBlock`
     /// without the chorus plant's rules): the block tag, without `#`, whose
     /// blocks it joins besides itself (a cable's machines).
@@ -590,6 +598,9 @@ pub struct Block {
     pub sign_text_glow: Option<bool>,
     /// The block farmland turns into; the template's base when unset.
     pub base_block: Option<String>,
+    /// Whether this block uses scaffolding-style collision (stand on top, climb up, descend
+    /// through like vanilla scaffolding).
+    pub scaffolding_collision: bool,
 }
 
 /// The paired blocks and vertical direction of a content growing plant.
@@ -982,6 +993,9 @@ pub struct Content {
     /// Every content file (`assets/...`, `data/...`), sorted.
     pub files: Vec<String>,
     pub blocks: Vec<Block>,
+    /// Package-relative declaration file path (`data/<ns>/horizon/block/<path>.json`)
+    /// for each file-declared block, keyed by block id. Code-declared blocks have none.
+    pub block_files: BTreeMap<String, String>,
     pub items: Vec<Item>,
     pub effects: Vec<MobEffect>,
     /// Its creative inventory tabs, by id.
@@ -1117,6 +1131,7 @@ impl Content {
             source,
             files,
             blocks: Vec::new(),
+            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1138,6 +1153,7 @@ impl Content {
             source: Source::Code,
             files: Vec::new(),
             blocks: Vec::new(),
+            block_files: BTreeMap::new(),
             items: Vec::new(),
             effects: Vec::new(),
             creative_tabs: Vec::new(),
@@ -1275,6 +1291,11 @@ impl Content {
         ))
     }
 
+    /// Package-relative declaration file path for a file-declared block, if any.
+    pub fn block_file(&self, id: &str) -> Option<&str> {
+        self.block_files.get(id).map(String::as_str)
+    }
+
     /// One content file's bytes.
     pub fn file(&self, name: &str) -> Result<Vec<u8>, String> {
         self.reader()?.read(name)
@@ -1389,6 +1410,7 @@ impl Content {
                 block_item: file.block_item,
                 pick_item: file.pick_item,
                 components: file.components,
+                menu: file.menu,
                 connects_to: file
                     .connects_to
                     .map(|t| t.trim_start_matches('#').to_owned()),
@@ -1399,11 +1421,13 @@ impl Content {
                 sign_text_color: file.sign_text_color,
                 sign_text_glow: file.sign_text_glow,
                 base_block: file.base_block,
+                scaffolding_collision: file.scaffolding_collision,
             };
             check_block(&block).map_err(|e| format!("{name}: {e}"))?;
             if block.item {
                 ids.insert(block.id.clone());
             }
+            self.block_files.insert(block.id.clone(), name);
             self.blocks.push(block);
         }
         check_growing_plant_pairs(&self.blocks.iter().collect::<Vec<_>>(), &self.namespaces)?;
@@ -1553,6 +1577,7 @@ impl Content {
                         return Err(format!("{name}: passenger attachments are finite numbers"));
                     }
                 }
+                file.validate_box(&name)?;
                 self.entity_types.push(EntityType { id: kind, ..file });
                 continue;
             }
@@ -1653,6 +1678,17 @@ impl Content {
                 }
             }
             self.menu_types.push(MenuType { id: menu, ..file });
+        }
+        // After every menu, so a block may name one declared in a later file.
+        for block in &self.blocks {
+            if let Some(menu) = &block.menu
+                && !self.menu_types.iter().any(|m| &m.id == menu)
+            {
+                return Err(format!(
+                    "{}: menu {menu:?} is not one of this mod's menu/ declarations",
+                    block.id
+                ));
+            }
         }
         Ok(())
     }
@@ -2512,6 +2548,7 @@ capabilities = ["registries"]
             [Block {
                 id: "ruby:ruby_block".into(),
                 template: "minecraft:iron_block".into(),
+                menu: None,
                 growing_plant: None,
                 shapes: None,
                 collision_shapes: None,
@@ -2541,6 +2578,7 @@ capabilities = ["registries"]
                 sign_text_color: None,
                 sign_text_glow: None,
                 base_block: None,
+                scaffolding_collision: false,
             }]
         );
         assert_eq!(content.items[0].id, "ruby:ruby");
@@ -2718,6 +2756,24 @@ capabilities = ["registries"]
             let e = hmod(case, MANIFEST_TEXT, files).unwrap_err();
             assert!(e.contains(why), "{case}: {e}");
         }
+    }
+
+    #[test]
+    fn a_block_names_the_menu_it_opens_and_only_one_of_its_own() {
+        let chest = br#"{"template": "minecraft:chest", "menu": "ruby:press"}"#;
+        let files: &[(&str, &[u8])] = &[
+            ("data/ruby/horizon/block/press.json", chest),
+            ("data/ruby/horizon/menu/press.json", br#"{"slots": 27}"#),
+        ];
+        let content = hmod("block-menu", MANIFEST_TEXT, files).unwrap();
+        assert_eq!(content.blocks[0].menu.as_deref(), Some("ruby:press"));
+
+        let files: &[(&str, &[u8])] = &[("data/ruby/horizon/block/press.json", chest)];
+        let e = hmod("block-menu-undeclared", MANIFEST_TEXT, files).unwrap_err();
+        assert!(
+            e.contains("menu \"ruby:press\" is not one of this mod's menu/ declarations"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -4347,6 +4403,18 @@ mod context_shape_tests {
         block.collision_context_shapes.clear();
         block.interaction_shapes = Some(bad);
         assert!(check_block(&block).is_err());
+    }
+
+    #[test]
+    fn block_file_parses_scaffolding_collision_flag() {
+        let plain: BlockFile =
+            serde_json::from_str(r#"{"template":"minecraft:iron_block"}"#).unwrap();
+        assert!(!plain.scaffolding_collision);
+        let scaffold: BlockFile = serde_json::from_str(
+            r#"{"template":"minecraft:iron_block","scaffolding_collision":true}"#,
+        )
+        .unwrap();
+        assert!(scaffold.scaffolding_collision);
     }
 }
 

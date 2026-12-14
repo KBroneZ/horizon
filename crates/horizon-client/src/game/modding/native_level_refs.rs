@@ -27,13 +27,13 @@ fn block_pos([x, y, z]: [i32; 3]) -> BlockPos {
 }
 
 /// Whether chunk `pos` lies inside the world (`/forceload`'s 30 million block bound).
-fn chunk_in_world(pos: [i32; 2]) -> bool {
+pub(super) fn chunk_in_world(pos: [i32; 2]) -> bool {
     const LIMIT: i32 = 30_000_000 >> 4;
     pos.iter().all(|c| (-LIMIT..LIMIT).contains(c))
 }
 
 /// Whether the mod running owns `controller`: a mod uses only the controllers it registered.
-fn calling_mod_owns(controller: TicketController) -> bool {
+pub(super) fn calling_mod_owns(controller: TicketController) -> bool {
     controller
         .owner()
         .is_some_and(|owner| mod_api::content::crash::current_native_mod() == Some(owner))
@@ -432,7 +432,9 @@ impl Game<'_> {
                 delta.loaded = chunks.contains_key(&(x, z));
             }
         }
-        Some(mod_api::__private::built::chunk_deltas(cursor, full, changes))
+        Some(mod_api::__private::built::chunk_deltas(
+            cursor, full, changes,
+        ))
     }
     /// Whether this chunk is loaded; false on a client or for a stale handle.
     pub(super) fn chunk_loaded(&self, chunk: ChunkRef) -> bool {
@@ -539,7 +541,7 @@ impl Game<'_> {
     }
     /// The streaming of the level a handle names now, or None for a stale or
     /// foreign one.
-    fn native_level_streaming(&self, level: LevelRef) -> Option<&Streaming> {
+    pub(super) fn native_level_streaming(&self, level: LevelRef) -> Option<&Streaming> {
         self.native_level_world(level)?;
         if level.dimension() == self.dim.key() {
             return Some(&self.streaming);
@@ -673,7 +675,7 @@ impl Game<'_> {
     /// The streaming of `chunk`'s level for a ticket of `controller`: None
     /// outside the calling mod's own controller, for a chunk outside the
     /// world and for a level the server has not opened.
-    fn mod_ticket_streaming(
+    pub(super) fn mod_ticket_streaming(
         &mut self,
         chunk: ChunkRef,
         controller: TicketController,
@@ -917,6 +919,28 @@ impl Game<'_> {
     pub(super) fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
         self.native_level_read_world(level)
             .is_some_and(|w| w.is_loaded_at(pos[0], pos[1], pos[2]))
+    }
+    /// Whether `pos` is inside a village (`ServerLevel.isVillage`: within one section of an
+    /// occupied village POI section, using the same occupied POI sections as raid logic).
+    /// Reads already-loaded chunks only, without loading chunks or adding tickets.
+    pub(super) fn level_is_village(
+        &self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Result<bool, mod_api::LevelReadError> {
+        let world = self.native_level_world_result(level)?;
+        if !world.is_loaded_at(pos[0], pos[1], pos[2]) {
+            return Err(mod_api::LevelReadError::Unavailable);
+        }
+        let mobs: &[horizon_client::mobs::Mob] = if level.dimension() == self.dim.key() {
+            &self.mobs
+        } else {
+            self.levels
+                .parked_mobs_of(level.dimension_id())
+                .ok_or(mod_api::LevelReadError::Stale)?
+        };
+        let centers = self.village_centers_for(world, mobs);
+        Ok(horizon_gameplay::village_siege::is_village(&centers, pos))
     }
     /// The stored light of one layer at `pos` (`BlockAndLightGetter.getBrightness`), 0 to 15.
     /// None as for `block_state`: a position that isn't loaded has no light to read.
@@ -1591,11 +1615,17 @@ mod tests {
 
             // The locked flag changes alone: the pixels stay; refusals change nothing.
             assert!(level.set_map_locked(game, id, true));
-            assert!(level.set_map_locked(game, id, true), "already locked is still true");
+            assert!(
+                level.set_map_locked(game, id, true),
+                "already locked is still true"
+            );
             let locked = level.map_data(game, id).unwrap();
             assert_eq!((locked.locked, locked.colors[5 + 2 * 128]), (true, 34));
             assert!(!stale.set_map_locked(game, id, false));
-            assert!(!level.set_map_locked(game, i32::MAX, false), "a map nothing made");
+            assert!(
+                !level.set_map_locked(game, i32::MAX, false),
+                "a map nothing made"
+            );
             assert!(level.map_data(game, id).unwrap().locked);
             // A new map keeps the centre, scale and colours it is given, in the level's dimension.
             let mut painted = vec![0u8; 128 * 128];
@@ -1604,9 +1634,16 @@ mod tests {
             assert_ne!(made, id);
             let new = level.map_data(game, made).unwrap();
             assert_eq!(new.center, [64, -64]);
-            assert_eq!((new.scale, new.dimension.as_str()), (2, "minecraft:overworld"));
+            assert_eq!(
+                (new.scale, new.dimension.as_str()),
+                (2, "minecraft:overworld")
+            );
             assert_eq!((new.colors[7 + 3 * 128], new.locked), (52, false));
-            assert_eq!(level.new_map(game, [0, 0], 5, &painted), None, "scale over 4");
+            assert_eq!(
+                level.new_map(game, [0, 0], 5, &painted),
+                None,
+                "scale over 4"
+            );
             assert_eq!(level.new_map(game, [0, 0], 0, &painted[..10]), None);
             assert_eq!(stale.new_map(game, [0, 0], 0, &painted), None);
 
@@ -2079,7 +2116,7 @@ mod tests {
             // update to save and unload, including their entity data.
             let old = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(-40, 40));
             game.world.chunks.insert((-40, 40), old.clone());
-            game.world.modified.insert((-40, 40));
+            game.world.mark_dirty((-40, 40));
             assert!(!game.chunk_loaded(far));
             assert!(game.chunk_set_forced(far, true));
             assert!(game.chunk_loaded(far), "loaded before returning");
@@ -2313,6 +2350,63 @@ mod tests {
     /// A game whose mods are `Machines` and `Other`, with their controllers registered.
     fn with_machines(test: impl FnOnce(&mut super::super::Game<'_>)) {
         mod_platform::testing::with_mods(mods(), || with_chunk_streaming(test));
+    }
+
+    /// A request made without generation for a chunk the save lacks answers `Absent` and holds
+    /// nothing; with generation it holds the chunk and is `Pending`; the ticket is the calling
+    /// mod's own, released once, and another mod can neither read nor release it.
+    #[test]
+    #[ignore = "daily"]
+    fn chunk_requests_hold_only_what_they_ask_for_and_release_once() {
+        use mod_api::ChunkTicketState;
+        with_machines(|game| {
+            let level = game.level(game.dim.id()).unwrap();
+            // Outside a mod's hook there is no caller to own a request.
+            assert_eq!(
+                game.level_request_chunk(level, [50, 50], quarry(), true),
+                None
+            );
+            let guard = in_mod("machines");
+            assert_eq!(
+                game.level_request_chunk(level, [50, 50], controller("other:vault"), true),
+                None,
+                "another mod's controller"
+            );
+            let absent = game
+                .level_request_chunk(level, [50, 50], quarry(), false)
+                .unwrap();
+            assert_eq!(
+                game.chunk_request_ticket_state(absent),
+                Some(ChunkTicketState::Absent)
+            );
+            assert!(
+                !game.streaming.mod_tickets().holds((50, 50)),
+                "nothing held"
+            );
+            let held = game
+                .level_request_chunk(level, [51, 51], quarry(), true)
+                .unwrap();
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                Some(ChunkTicketState::Pending)
+            );
+            assert!(game.streaming.mod_tickets().holds((51, 51)));
+            drop(guard);
+            let _other = in_mod("other");
+            assert_eq!(
+                game.chunk_request_ticket_state(held),
+                None,
+                "not the owner's"
+            );
+            assert!(!game.chunk_request_ticket_release(held));
+            drop(_other);
+            let _guard = in_mod("machines");
+            assert!(game.chunk_request_ticket_release(held));
+            assert!(!game.chunk_request_ticket_release(held), "released once");
+            assert_eq!(game.chunk_request_ticket_state(held), None);
+            assert!(!game.streaming.mod_tickets().holds((51, 51)));
+            assert!(game.chunk_request_ticket_release(absent));
+        });
     }
 
     #[test]
@@ -3989,7 +4083,8 @@ mod environment_read_tests {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;
         }
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
@@ -4008,8 +4103,106 @@ mod environment_read_tests {
         let ore_key = mod_api::__private::block_key("minecraft:diamond_ore").unwrap();
         let gold_key = mod_api::__private::block_key("minecraft:gold_ore").unwrap();
 
-        assert_eq!(loaded.sections_with_block(&game, ore_key), Some(vec![-3, 1]));
-        assert_eq!(loaded.sections_with_block(&game, gold_key), Some(Vec::new()));
+        assert_eq!(
+            loaded.sections_with_block(&game, ore_key),
+            Some(vec![-3, 1])
+        );
+        assert_eq!(
+            loaded.sections_with_block(&game, gold_key),
+            Some(Vec::new())
+        );
         assert_eq!(unloaded.sections_with_block(&game, ore_key), None);
+    }
+
+    #[test]
+    fn level_is_village_reads_occupied_poi_sections_without_loading_chunks() {
+        if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
+            return;
+        }
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
+        for x in 0..=2 {
+            for z in 0..=2 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        let registry = game.pack.assets.registry;
+        let air = registry.default_state("minecraft:air").unwrap();
+        let foot = registry.default_state("minecraft:white_bed").unwrap();
+        let mut head_state = registry.state(foot).unwrap().clone();
+        head_state.properties.insert("part".into(), "head".into());
+        let head = registry.id(&head_state).unwrap();
+        game.world.set(2, 64, 2, foot).unwrap();
+        game.world.set(2, 64, 1, head).unwrap();
+
+        let level = <dyn mod_api::Host>::level(&game, "minecraft:overworld").unwrap();
+        let chunks_before = (game.world.chunks.len(), game.streaming.pending());
+
+        // An unclaimed bed is not an occupied village POI.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Claim the bed with a living villager.
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:villager")
+            .unwrap()
+            .clone();
+        let mut villager = horizon_client::mobs::Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(3.5, 64.0, 2.5),
+            0.0,
+        );
+        villager.extra.bed = Some([2, 64, 1]);
+        game.mobs.push(villager);
+
+        // Same section and neighboring sections (Chebyshev distance <= 1) answer true.
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 64, 1]), Ok(true));
+        assert_eq!(level.is_village(&game, [16, 80, 16]), Ok(true));
+        // Two sections away answers false.
+        assert_eq!(level.is_village(&game, [32, 64, 1]), Ok(false));
+
+        // Querying an unloaded chunk or out-of-bounds y returns Unavailable without loading chunks.
+        assert_eq!(
+            level.is_village(&game, [80, 64, 80]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            level.is_village(&game, [2, 400, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
+        assert_eq!(
+            (game.world.chunks.len(), game.streaming.pending()),
+            chunks_before,
+            "is_village must not load or queue chunks"
+        );
+
+        // Removing the claimed bed head ends the village claim immediately.
+        game.world.set(2, 64, 1, air).unwrap();
+        assert_eq!(level.is_village(&game, [2, 64, 1]), Ok(false));
+
+        // Stale epoch, unopened dimension, and client execution role return typed errors.
+        let stale = LevelRef::new(
+            mod_api::WorldEpoch::new(level.epoch().get() + 1),
+            mod_api::DimensionKey::OVERWORLD,
+        );
+        assert_eq!(
+            stale.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        let unopened = LevelRef::new(level.epoch(), mod_api::DimensionKey::NETHER);
+        assert_eq!(
+            unopened.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Stale)
+        );
+        game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
+        assert_eq!(
+            level.is_village(&game, [2, 64, 1]),
+            Err(mod_api::LevelReadError::Unavailable)
+        );
     }
 }

@@ -66,6 +66,10 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   needed. `--pregen` still enables it for the whole run. Dedicated servers use their own property.
 - Turning it off hides the command without cancelling an existing task; turn it on again to manage
   that task, or cancel it first. See [pregeneration](pregeneration.md).
+- A Horizon crate, `horizon-pregen`, registered by `horizon-official`: its switch per splitscreen
+  player, its line in `horizon-extras.txt` (same key) and its row in the Extras page's World group.
+  The engine keeps the command and asks `horizon_hooks::Hooks::pregen_command` when a world opens
+  and after a setting changes; the plain executable offers `/pregen` only with `--pregen`.
 
 ### Fullbright (`fullbright`, default off)
 - Displays blocks and entities with a fully bright lightmap, including in dark caves.
@@ -162,6 +166,17 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
   extra off Horizon does exactly that. Below 231 sounds at once nothing
   changes either way. Streaming sounds (music, records) are untouched
   (`sound_engine.rs`, `listener_reserve`). Client-only.
+
+### macOS Shift hotbar scroll fix (`macosShiftHotbarScrollFix`, default off, macOS only)
+- On macOS, holding Shift turns a vertical wheel scroll into a horizontal one
+  with the same sign, and vanilla negates a horizontal-only scroll for the
+  hotbar, so Shift plus the wheel runs backwards (MC-266429).
+- On, while Shift is held on macOS, a horizontal-only wheel scroll keeps its
+  sign for the hotbar and for the spectator menu, which reads the same wheel
+  value in vanilla, so the slot changes in the direction scrolled.
+- Off, the default, the wheel is vanilla's in every case. The switch is on
+  Options, Controls, below vanilla's rows, and the choice is saved in
+  `horizon-extras.txt`.
 
 ### Mouse Tweaks controls (`mouseTweaks`, default off; `mouseTweaksWheel`, default on)
 In the player inventory, chest-like containers (chests, barrels, ender chests,

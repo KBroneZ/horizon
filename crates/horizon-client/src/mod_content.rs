@@ -123,6 +123,14 @@ pub fn menu_types(mods: &[ContentMod]) -> Vec<&MenuType> {
     menus
 }
 
+/// every block a content mod gives a container menu, as `(block, menu)`.
+pub fn block_menus(mods: &[ContentMod]) -> Vec<(String, String)> {
+    mods.iter()
+        .flat_map(|m| &m.content.blocks)
+        .filter_map(|b| b.menu.clone().map(|menu| (b.id.clone(), menu)))
+        .collect()
+}
+
 static FLUID_LOOKS: std::sync::RwLock<BTreeMap<String, FluidLook>> =
     std::sync::RwLock::new(BTreeMap::new());
 
@@ -1250,9 +1258,9 @@ fn read_json(path: &Path) -> Result<J> {
 
 impl Plan<'_> {
     /// `entity-types.json` with a row for each mod type: its template's, so its
-    /// size, eyes and category remain the template's (eyes, spawners and `reg.entity_types`),
-    /// with `template`, attachments and attribute bases (`MobTypes`
-    /// makes the mob from it). Template values stay raw text: rewriting a float
+    /// category remains the template's (spawners and `reg.entity_types`), and so do
+    /// its size and eyes unless it declares a box, with `template`, attachments and
+    /// attribute bases (`MobTypes` makes the mob from it). Template values stay raw text: rewriting a float
     /// such as a zombie's `movement_speed` can come back one ulp off.
     fn entity_types_json(&self, bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
         use serde_json::value::RawValue;
@@ -1493,17 +1501,21 @@ impl<'a> Plan<'a> {
                     };
                     row.get(4)?.get("properties")
                 };
+                let decl_label = match m.content.block_file(&decl.id) {
+                    Some(file) => format!("{file}: {}", decl.id),
+                    None => decl.id.clone(),
+                };
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
                         return Err(format!(
-                            "{}: state property {key} is already on {}",
-                            decl.id, decl.template
+                            "{decl_label}: state property {key} is already on {}",
+                            decl.template
                         )
                         .into());
                     }
                 }
                 let combos = combinations(&decl.state_properties, &decl.default_state)
-                    .map_err(|e| format!("{}: {e}", decl.id))?;
+                    .map_err(|e| format!("{decl_label}: {e}"))?;
                 // A `default_state` key the block itself declares is its own,
                 // and `combinations` already checks that value against the
                 // property. Only a key the template already has narrows which
@@ -1517,7 +1529,7 @@ impl<'a> Plan<'a> {
                     .any(|key| !decl.state_properties.contains_key(key));
                 if on_template {
                     let mut wanted = properties(default).cloned().ok_or_else(|| {
-                        format!("{}: template default has no state properties", decl.id)
+                        format!("{decl_label}: template default has no state properties")
                     })?;
                     for (key, value) in &decl.default_state {
                         if decl.state_properties.contains_key(key) {
@@ -1525,8 +1537,8 @@ impl<'a> Plan<'a> {
                         }
                         if wanted.get(key).is_none() {
                             return Err(format!(
-                                "{}: unknown state property {key} on {}",
-                                decl.id, decl.template
+                                "{decl_label}: unknown state property {key} on {}",
+                                decl.template
                             )
                             .into());
                         }
@@ -1545,8 +1557,7 @@ impl<'a> Plan<'a> {
                         .collect();
                     if matches.len() != 1 {
                         return Err(format!(
-                            "{}: default_state {:?} matches {} states of {}",
-                            decl.id,
+                            "{decl_label}: default_state {:?} matches {} states of {}",
                             decl.default_state,
                             matches.len(),
                             decl.template
@@ -1892,7 +1903,9 @@ impl<'a> Plan<'a> {
                         row.set("outline", J::Arr(boxes));
                         row.set("outline_edges", J::Arr(shape_edges(shape)));
                     }
-                    if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
+                    if b.decl.scaffolding_collision {
+                        row.set("full_collision", J::Bool(false));
+                    } else if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
                         let shape = &shapes[state_index];
                         row.set(
                             "full_collision",
@@ -2484,6 +2497,19 @@ impl<'a> Plan<'a> {
         }
         if !contexts.is_empty() {
             root.insert("context_shapes".into(), Tag::List(contexts));
+        }
+        if collision {
+            let mut scaffolding = Vec::new();
+            for block in &self.blocks {
+                if block.decl.scaffolding_collision {
+                    for offset in 0..block.order.len() {
+                        scaffolding.push((block.rename.first as usize + offset) as i32);
+                    }
+                }
+            }
+            if !scaffolding.is_empty() {
+                root.insert("scaffolding_collision".into(), Tag::IntArray(scaffolding));
+            }
         }
         let Some(Tag::IntArray(mapping)) = root.get_mut(&JavaString::from("cached_shapes")) else {
             return Err("collision table has no mapping".into());

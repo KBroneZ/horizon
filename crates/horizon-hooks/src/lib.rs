@@ -140,6 +140,13 @@ pub trait Hooks: Sync {
     fn ended(&self, _end: &Ended<'_>) -> Option<Reconnect> {
         None
     }
+
+    /// Whether this window's own worlds (single-player and hosted LAN) offer `/pregen`, with its
+    /// cheat and permission checks (Horizon's chunk pregeneration). Asked when such a world opens
+    /// and after the player changes a setting; `--pregen` offers it for the whole run anyway.
+    fn pregen_command(&self) -> bool {
+        false
+    }
 }
 
 /// What [`Hooks::connecting`] gets.
@@ -507,6 +514,11 @@ pub mod engine {
             }
         }
         plan
+    }
+
+    /// [`Hooks::pregen_command`]: whether any hook says so.
+    pub fn pregen_command() -> bool {
+        all().iter().any(|hooks| hooks.pregen_command())
     }
 }
 

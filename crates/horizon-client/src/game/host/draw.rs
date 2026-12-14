@@ -40,6 +40,14 @@ impl<'a, 'g> GameDrawContext<'a, 'g> {
         let [dx, dy] = self.translation();
         [x0 + dx, y0 + dy, x1 + dx, y1 + dy]
     }
+
+    fn translated_entity_view(&self, mut view: GuiEntityView) -> GuiEntityView {
+        view.rect = self.translated_corners(view.rect);
+        if let GuiEntityLook::At(at) = view.look {
+            view.look = GuiEntityLook::At(self.translated_at(at));
+        }
+        view
+    }
 }
 impl Drop for GameDrawContext<'_, '_> {
     fn drop(&mut self) {
@@ -87,6 +95,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         let at = self.translated_at(at);
         self.game
             .native_text(&mut *self.surface, text, at, argb, shadow)
+    }
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        let at = self.translated_at(at);
+        self.game
+            .native_text_scaled(&mut *self.surface, text, at, argb, shadow, scale)
     }
     fn item_stack(&mut self, stack: &ItemStack, at: [f32; 2], size: f32) -> bool {
         let Ok(stack) = crate::game::api_values::stack_value(stack) else {
@@ -211,17 +224,29 @@ impl DrawContext for GameDrawContext<'_, '_> {
     fn pop_clip(&mut self) -> Result<(), GuiClipRefusal> {
         self.clips.pop(self.surface)
     }
-    fn entity(
-        &mut self,
-        entity: &GuiEntity,
-        mut view: GuiEntityView,
-    ) -> Result<(), GuiEntityError> {
-        view.rect = self.translated_corners(view.rect);
-        if let GuiEntityLook::At(at) = view.look {
-            view.look = GuiEntityLook::At(self.translated_at(at));
-        }
+    fn entity(&mut self, entity: &GuiEntity, view: GuiEntityView) -> Result<(), GuiEntityError> {
+        let view = self.translated_entity_view(view);
         self.game
             .native_draw_entity(&mut *self.surface, entity, view)
+    }
+    fn player_skin(
+        &mut self,
+        texture: &Identifier,
+        model: PlayerModel,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerSkinError> {
+        let view = self.translated_entity_view(view);
+        self.game
+            .native_draw_player_skin(&mut *self.surface, texture, model, view)
+    }
+    fn player_profile(
+        &mut self,
+        profile: &GuiPlayerProfile,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerProfileError> {
+        let view = self.translated_entity_view(view);
+        self.game
+            .native_draw_player_profile(&mut *self.surface, profile, view)
     }
     fn draw_menu_background(&mut self, rect: [f32; 4], in_world: bool) {
         let rect = self.translated_rect(rect);
@@ -364,6 +389,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     }
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
+    }
+    fn model_frame(&mut self) -> bool {
+        self.game.native_draw_model_frame(&mut *self.surface)
     }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
         self.game
