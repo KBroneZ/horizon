@@ -7,6 +7,7 @@
 //! inventory extras). Auto-reconnect left already (`horizon-reconnect`).
 #[path = "extras/mouse_tweaks.rs"]
 pub(in crate::game) mod mouse_tweaks;
+#[path = "extras/pvp.rs"]
 pub(in crate::game) mod pvp;
 #[path = "extras/sorting.rs"]
 mod sorting;
