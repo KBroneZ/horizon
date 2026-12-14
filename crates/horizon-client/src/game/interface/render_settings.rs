@@ -55,7 +55,7 @@ impl Game<'_> {
     /// changes"): when HDR or the pick (unless refused) call for another frame than the
     /// renderer's, it is made again before this frame draws.
     pub(super) fn follow_frame(&mut self) {
-<        let split = self.options.role.paced() || self.options.role.is_guest();
+        let split = self.options.role.paced() || self.options.role.is_guest();
         // Split-screen's renderer isn't made again here, so the Anti-aliasing button offers
         // 4x MSAA there only where the renderer already has its pipelines.
         if let Some(r) = self.renderer.as_mut() {

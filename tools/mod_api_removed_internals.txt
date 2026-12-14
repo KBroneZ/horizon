@@ -227,3 +227,7 @@ horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  
 horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
 horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
 horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
+horizon_client::game::Game<'_>::split_auth  #15400
+horizon_client::game::Game<'_>::split_window  #15400
+horizon_client::game::launch_options::Options::paced_by_split  #15400
+horizon_client::game::launch_options::Options::split_guest  #15400

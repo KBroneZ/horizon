@@ -716,7 +716,7 @@ fn main() {
     // A mod screen never turns the camera; one that grabbed the pointer reads the motion itself.
     for grab in [false, true] {
         let mut game = Game {
-<            pending_save: None, captured: true, focused: true, keyboard_mouse: true,
+            pending_save: None, captured: true, focused: true, keyboard_mouse: true,
             options: Options { offscreen: false, role: Role { window: false } }, screen: Screen::Mod, mouse: MouseLook::default(),
             last_input: Instant::now(), pad: Pad { radial: Radial(false) }, scripted: false,
             unclaimed_window: false, replay: Replay { driver: None },

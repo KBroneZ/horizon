@@ -458,7 +458,7 @@ impl Game<'_> {
             };
             let label = match (id, &additions) {
                 (14, Some((label, _))) => label.clone(),
-<                _ => Text::translate(key, &[]),
+                _ => Text::translate(key, &[]),
             };
             let agent_id = match key {
                 "menu.returnToGame" => Some("back-to-game"),
@@ -611,7 +611,7 @@ impl Game<'_> {
     }
     /// The pause menu's full-width rows above Options: Splitscreen's settings, then the pages
     /// crates registered for the pause menu (`horizon_hooks::pages`), by their title.
-<    fn pause_rows(&self) -> impl Iterator<Item = (&'static str, u8)> {
+    fn pause_rows(&self) -> impl Iterator<Item = (&'static str, u8)> {
         let split = self.options.role.is_guest() || self.split_hud.menu;
         let pages = horizon_hooks::pages::engine::all().iter().enumerate();
         let added = pages
