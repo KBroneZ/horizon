@@ -2,51 +2,26 @@
 //! answers `SUCCESS_SERVER` for it, so `Mob.interact` posts `ENTITY_INTERACT` with the
 //! player as its source, at the mob. The offspring is `getBreedOffspring(level, this)`,
 //! so a mooshroom's 1-in-1024 colour flip is rolled with the parent as its own mate.
-use crate::game::{
-    Audio, Game, InteractTarget, Options, Progress, Screen, Settings, execution_role,
-    load_resources,
-};
+use crate::game::{Game, InteractTarget, Screen};
 use horizon_client::chunk::Chunk;
 use horizon_client::items::ItemStack;
 use horizon_client::mobs::{Mob, Species, Who};
 use horizon_client::motion::PlayerMotion;
 use horizon_core::geometry::Vec3;
 use horizon_core::position::ChunkPos;
-use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
+use horizon_core::random::{LegacyRandom, RandomSource};
 use std::sync::Arc;
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
         root.clone(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        true,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&root),
-        None,
-    )
-    .unwrap();
+        crate::game::execution_role::ExecutionRole::IntegratedServer,
+    );
     game.build_registries();
     game.set_allow_commands(true);
     game.world
@@ -86,9 +61,10 @@ fn posted() -> Vec<(&'static str, [f64; 3], Option<Who>)> {
 }
 
 #[test]
-#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+#[ignore = "daily"]
 fn an_egg_used_on_a_mob_posts_entity_interact() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     watch();
     spawn(&mut game, "minecraft:cow", 7, [2.5, 64.0, 2.5]);
     game.inventory[0] = Some(ItemStack::new("minecraft:cow_spawn_egg", 1));
@@ -118,9 +94,10 @@ fn an_egg_used_on_a_mob_posts_entity_interact() {
 }
 
 #[test]
-#[ignore = "needs prepared resources in HORIZON_TEST_RESOURCES"]
+#[ignore = "daily"]
 fn a_mooshroom_egg_child_rolls_the_colour_flip() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     // `MushroomCow.getBreedOffspring(level, this)` on the egg path: the mate is
     // the parent, so `nextInt(1024) == 0` always changes the colour, and every
     // other roll spends the coin flip that can only pick the same colour.
@@ -133,7 +110,7 @@ fn a_mooshroom_egg_child_rolls_the_colour_flip() {
     for (seed, parent) in [(flip, 0), (flip, 1), (keep, 0), (keep, 1)] {
         spawn(&mut game, "minecraft:mooshroom", 9, [2.5, 64.0, 2.5]);
         game.mobs[0].extra.variant = parent;
-        game.mobs[0].random = EntityRandom::own(LegacyRandom::new(seed));
+        game.mobs[0].random = horizon_core::random::EntityRandom::own(LegacyRandom::new(seed));
         game.inventory[0] = Some(ItemStack::new("minecraft:mooshroom_spawn_egg", 1));
         assert!(game.interact_mob(target(9)).unwrap());
         let child = game

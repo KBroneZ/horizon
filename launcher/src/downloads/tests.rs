@@ -162,6 +162,7 @@ fn config() -> Config {
     }
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn thousands_of_assets_are_bounded_and_connections_reused() {
     let body = data(256);
     let server = Server::new(body.clone(), Duration::from_millis(2)).await;
@@ -191,6 +192,7 @@ async fn thousands_of_assets_are_bounded_and_connections_reused() {
     assert_eq!(progress.connections, 0);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn segmented_transfers_validate_and_fallback_without_corrupt_output() {
     let body = data(128 << 10);
     let server = Server::new(body.clone(), Duration::from_millis(2)).await;
@@ -215,6 +217,7 @@ async fn segmented_transfers_validate_and_fallback_without_corrupt_output() {
         .any(|(p, r)| p == "/file" && r.is_some_and(|(a, _)| a > 0)));
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn transient_disconnect_resumes_only_validated_ranges() {
     let body = data(16 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -236,6 +239,7 @@ async fn transient_disconnect_resumes_only_validated_ranges() {
     assert!(engine.progress().retried > 0);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn corrupt_cache_is_repaired_duplicates_coalesce_and_bad_hashes_never_publish() {
     let body = data(1024);
     let server = Server::new(body.clone(), Duration::from_millis(10)).await;
@@ -263,6 +267,7 @@ async fn corrupt_cache_is_repaired_duplicates_coalesce_and_bad_hashes_never_publ
     assert_eq!(server.state.requests.lock().unwrap().len(), 2);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn cancellation_and_inactivity_release_resources_and_cleanup() {
     let body = data(128 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -295,6 +300,7 @@ async fn cancellation_and_inactivity_release_resources_and_cleanup() {
     assert!(!stalled.path.exists());
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn rate_limits_wait_and_permanent_failures_do_not_retry() {
     let body = data(64);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -343,6 +349,7 @@ fn retry_after_seconds_and_dates_are_bounded() {
     assert_eq!(retry_after("invalid", now), Duration::ZERO);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn metadata_never_follows_an_insecure_redirect() {
     let server = Server::new(data(64), Duration::ZERO).await;
     let engine = Downloader::new(config()).unwrap();
@@ -368,7 +375,25 @@ async fn metadata_never_follows_an_insecure_redirect() {
         assert!(redirect_target(&secure, target).is_err());
     }
 }
+
+#[test]
+fn an_initial_plain_http_url_is_refused_before_any_request() {
+    let engine = Downloader::new(config()).unwrap();
+    for url in [
+        "http://example.invalid/version.json",
+        "http://maven.example/org/x.jar",
+        "ftp://example.invalid/x",
+    ] {
+        let error = run(engine.metadata(url, &AtomicBool::new(false))).unwrap_err();
+        assert!(error.contains("HTTPS"), "{url}: {error}");
+    }
+    // Loopback http stays fetchable: every fixture server above serves on it.
+    assert!(crate::proxy::secure_url("http://127.0.0.1:8130/file"));
+    assert!(crate::proxy::secure_url("https://example.invalid/file"));
+}
+
 #[tokio::test]
+#[ignore = "daily"]
 async fn missing_or_malformed_hashes_never_reuse_cache_or_start_a_request() {
     let body = data(64);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -393,6 +418,7 @@ async fn missing_or_malformed_hashes_never_reuse_cache_or_start_a_request() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn startup_sweep_only_removes_generated_files_from_exited_processes() {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--list")
@@ -500,6 +526,7 @@ async fn benchmark_download_pipeline() {
     println!("DOWNLOAD_BENCH mode={mode} files=2000 bytes={} seconds={elapsed:.4} mib_s={:.4} accepted_connections={} peak_requests={}",2000*body.len(),(2000*body.len()) as f64/(1<<20) as f64/elapsed,server.state.accepted.load(Relaxed),server.state.peak.load(Relaxed));
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn global_budget_covers_two_hosts_metadata_and_segment_streams() {
     let body = data(64 << 10);
     let a = Server::new(body.clone(), Duration::from_millis(5)).await;
@@ -545,7 +572,87 @@ async fn global_budget_covers_two_hosts_metadata_and_segment_streams() {
     assert!(a.state.peak.load(Relaxed) <= 2);
     assert!(b.state.peak.load(Relaxed) <= 2);
 }
+#[test]
+fn http_installation_matches_the_existing_layout_and_runtime() {
+    let body = br#"{"objects":{}}"#.to_vec();
+    let server = run(Server::new(body.clone(), Duration::ZERO));
+    let legacy = tempfile::tempdir().unwrap();
+    let concurrent = tempfile::tempdir().unwrap();
+    let hash = format!("{:x}", Sha1::digest(&body));
+    let file = |route: &str| serde_json::json!({"url":format!("{}{route}",server.url),"sha1":hash,"size":body.len(),"path":"org/fake/library.jar"});
+    let manifest=serde_json::json!({"downloads":{"client":file("/client")},"libraries":[{"downloads":{"artifact":file("/library")}}],"assetIndex":{"id":"test","url":format!("{}/index",server.url),"sha1":hash,"size":body.len()}}).to_string();
+    let pins = crate::sources::Pins::for_version(
+        "test",
+        &format!("{:x}", Sha1::digest(manifest.as_bytes())),
+    );
+    let cancel = AtomicBool::new(false);
+    let fetch = |url: &str| {
+        Ok(if url.ends_with("test.json") {
+            manifest.as_bytes().to_vec()
+        } else {
+            body.clone()
+        })
+    };
+    crate::mojang::download(&pins, legacy.path(), "osx", 2, &fetch, &cancel, &|_| {}).unwrap();
+    crate::mojang::download_http(
+        &pins,
+        concurrent.path(),
+        "osx",
+        16,
+        &fetch,
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    for path in [
+        "versions/test/test.json",
+        "versions/test/test.jar",
+        "libraries/org/fake/library.jar",
+        "assets/indexes/test.json",
+    ] {
+        assert_eq!(
+            std::fs::read(legacy.path().join(path)).unwrap(),
+            std::fs::read(concurrent.path().join(path)).unwrap()
+        );
+    }
+    let platform = crate::mojang::java_platform().unwrap();
+    let runtime_manifest=serde_json::json!({"files":{"bin/java":{"type":"file","executable":true,"downloads":{"raw":file("/java")}}}}).to_string();
+    let index=serde_json::json!({platform:{"test-runtime":[{"version":{"name":"test"},"manifest":{"url":"https://manifest.test/runtime","sha1":format!("{:x}",Sha1::digest(runtime_manifest.as_bytes()))}}]}}).to_string();
+    let runtime_fetch = |url: &str| {
+        Ok(if url.ends_with("all.json") {
+            index.as_bytes().to_vec()
+        } else if url == "https://manifest.test/runtime" {
+            runtime_manifest.as_bytes().to_vec()
+        } else {
+            body.clone()
+        })
+    };
+    let old = crate::mojang::java_runtime(
+        "test-runtime",
+        legacy.path(),
+        2,
+        &runtime_fetch,
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    let new = crate::mojang::java_runtime_http(
+        "test-runtime",
+        concurrent.path(),
+        16,
+        &runtime_fetch,
+        &cancel,
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(old.join("bin/java")).unwrap(),
+        std::fs::read(new.join("bin/java")).unwrap()
+    );
+}
+
 #[tokio::test]
+#[ignore = "daily"]
 async fn range_probes_honor_retry_after_before_any_followup_request() {
     let body = data(64 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -562,6 +669,7 @@ async fn range_probes_honor_retry_after_before_any_followup_request() {
     assert_eq!(server.state.requests.lock().unwrap()[0].1, Some((0, 0)));
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn unknown_size_disconnect_restarts_without_appending_the_whole_response() {
     let body = data(16 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -591,6 +699,7 @@ fn cancelled_install_does_not_cancel_independent_metadata() {
     assert_eq!(result.unwrap(), b"metadata");
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn socks_proxy_resolves_hostnames_remotely_like_the_previous_transport() {
     for scheme in ["socks", "socks5", "socks5h"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -642,6 +751,7 @@ async fn socks_proxy_resolves_hostnames_remotely_like_the_previous_transport() {
     }
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn successive_jobs_reset_progress_and_share_budgets() {
     let body = data(64 << 10);
     let server = Server::new(body.clone(), Duration::from_millis(10)).await;
@@ -686,6 +796,7 @@ async fn successive_jobs_reset_progress_and_share_budgets() {
     assert!(server.state.peak.load(Relaxed) <= 2);
 }
 #[tokio::test]
+#[ignore = "daily"]
 async fn required_failures_abort_queued_and_active_siblings() {
     let body = data(128 << 10);
     let server = Server::new(body.clone(), Duration::ZERO).await;
@@ -707,6 +818,7 @@ async fn required_failures_abort_queued_and_active_siblings() {
 }
 
 #[tokio::test]
+#[ignore = "daily"]
 async fn changing_proxy_routes_never_reuses_a_previous_hosts_keepalive_pool() {
     let direct = Server::new(b"direct".to_vec(), Duration::ZERO).await;
     let proxy_a = Server::new(b"proxy-a".to_vec(), Duration::ZERO).await;
@@ -734,4 +846,50 @@ async fn changing_proxy_routes_never_reuses_a_previous_hosts_keepalive_pool() {
     assert!(engine
         .client_for_proxy(Some("socks3://127.0.0.1:9".into()))
         .is_err());
+}
+
+/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                panic!("deliberately poisoned lock");
+            });
+            let _ = thread.join();
+        });
+    }));
+    assert!(lock.lock().is_err(), "the lock is poisoned");
+}
+
+#[test]
+fn a_poisoned_client_cache_recovers_for_the_next_request() {
+    let engine = Downloader::new(config()).unwrap();
+    poison_lock(&engine.clients);
+    // The direct client is read back through the recovered lock.
+    assert!(engine.client_for_proxy(None).is_ok());
+    // And a proxied one is built and cached through it too.
+    let proxied = "http://127.0.0.1:9".to_owned();
+    assert!(engine.client_for_proxy(Some(proxied.clone())).is_ok());
+    assert!(engine.client_for_proxy(Some(proxied)).is_ok());
+    // The visible-metrics slot recovers the same way, on a slot of its own.
+    let metrics = Arc::new(Metrics {
+        counters: Counters::default(),
+        started: Instant::now(),
+    });
+    metrics.counters.active.fetch_add(1, Relaxed);
+    let visible = Mutex::new(Some(Arc::downgrade(&metrics)));
+    assert_eq!(
+        current_progress_in(&visible).map(|p| p.active),
+        Some(1),
+        "shown before the poison"
+    );
+    poison_lock(&visible);
+    assert_eq!(
+        current_progress_in(&visible).map(|p| p.active),
+        Some(1),
+        "still shown through the recovered lock"
+    );
+    *visible.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(current_progress_in(&visible).is_none());
 }

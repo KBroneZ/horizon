@@ -13,8 +13,9 @@ fn texel(x: u32, y: u32) -> [u8; 4] {
 }
 
 #[test]
-#[ignore = "requires a host GPU; missing adapter is a failure"]
+#[ignore = "daily"]
 fn a_pack_reads_paged_maps_at_the_colours_coordinates() {
+    let _gpu = crate::gfx::test_gpu::lock();
     let instance = crate::gfx::test_gpu::instance();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -46,7 +47,13 @@ void main() {
     else if (x == 4) gl_FragData[0] = texture2D(normals, at(19.0, 4.0));
     else if (x == 5) gl_FragData[0] = texture2D(normals, at(50.0, 30.0));
     else if (x == 6) gl_FragData[0] = texture2D(specular, at(25.0, 10.0));
-    else gl_FragData[0] = texture2D(normals, at(33.0, 5.0));
+    else if (x == 7) gl_FragData[0] = texture2D(normals, at(33.0, 5.0));
+    else if (x == 8) gl_FragData[0] = texelFetch(normals, ivec2(32, 16), 0);
+    else if (x == 9) gl_FragData[0] = texelFetch(normals, ivec2(50, 30), 0);
+    else if (x == 10) gl_FragData[0] = vec4(vec2(textureSize(normals, 0)) / 255.0, 0.0, 1.0);
+    else if (x == 11) gl_FragData[0] = texelFetch(specular, ivec2(25, 10), 0);
+    else if (x == 12) gl_FragData[0] = texelFetch2D(normals, ivec2(32, 16), 0);
+    else gl_FragData[0] = vec4(vec2(textureSize2D(normals, 0)) / 255.0, 0.0, 1.0);
 }
 "#,
     )
@@ -138,7 +145,7 @@ void main() {
     pass.paged = true;
     post.set_paged_maps([Some(map), None]);
     post.copied |= 1;
-    post.resize(&device, [8, 1]);
+    post.resize(&device, &queue, [14, 1]);
     let read = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 256,
@@ -161,7 +168,7 @@ void main() {
             ..Default::default()
         });
     }
-    let group = post.bind(&device, &queue, &mut encoder, &mut pass, [8, 1]);
+    let group = post.bind(&device, &queue, &mut encoder, &mut pass, [14, 1]);
     {
         let mut render = post.begin(&mut encoder, &pass);
         render.set_pipeline(pass.render());
@@ -182,7 +189,7 @@ void main() {
             },
         },
         wgpu::Extent3d {
-            width: 8,
+            width: 14,
             height: 1,
             depth_or_array_layers: 1,
         },
@@ -201,6 +208,12 @@ void main() {
         crate::sprites::FLAT_NORMAL,
         crate::sprites::NO_SPECULAR,
         local(33, 5),
+        local(32, 16),
+        crate::sprites::FLAT_NORMAL,
+        [64, 32, 0, 255],
+        crate::sprites::NO_SPECULAR,
+        local(32, 16),
+        [64, 32, 0, 255],
     ];
     for (i, e) in expected.iter().enumerate() {
         assert_eq!(&data[i * 4..i * 4 + 4], e, "pixel {i}");

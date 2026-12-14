@@ -5,6 +5,8 @@
 //! This file only lists the probes, so that adding one reruns no harness: tools/parity.py leaves it out of
 //! their dependencies. How a probe runs is in dispatch.rs.
 extern crate horizon_client_lib as horizon_client;
+#[path = "../../src/test_resources.rs"]
+mod test_resources;
 #[macro_use]
 mod dispatch;
 
@@ -17,6 +19,7 @@ mod audio_attributes_fixture;
 /// Sound-engine fakes the audio probes share.
 mod audio_common;
 mod auto_jump_probe;
+mod bitmap_advance_fixture;
 mod block_entity_anim_fixture;
 mod block_entity_render_fixture;
 mod block_entity_tickers_fixture;
@@ -38,6 +41,7 @@ mod conversion_tags_fixture;
 mod creative_mining_probe;
 mod creative_search_fixture;
 mod cushion_placement_probe;
+mod dialog_text_hover_probe;
 mod emitter_particles_probe;
 mod enchant_durability_fixture;
 mod enchanting_fixture;
@@ -75,6 +79,7 @@ mod marker_particles_probe;
 mod menu_fixture;
 mod mipmap_probe;
 mod mob_ai_probe;
+mod mob_attribute_nbt_fixture;
 mod mob_attributes_fixture;
 mod music_fixture;
 mod natural_spawn_fixture;
@@ -134,6 +139,7 @@ probes! {
     arrow_probe,
     audio_attributes_fixture,
     auto_jump_probe,
+    bitmap_advance_fixture,
     block_entity_anim_fixture,
     block_entity_render_fixture,
     block_entity_tickers_fixture,
@@ -193,6 +199,7 @@ probes! {
     menu_fixture,
     mipmap_probe,
     mob_ai_probe,
+    mob_attribute_nbt_fixture,
     mob_attributes_fixture,
     music_fixture,
     natural_spawn_fixture,
@@ -237,6 +244,7 @@ probes! {
     tooltip_display_fixture,
     text_display_fixture,
     text_display_render_fixture,
+    dialog_text_hover_probe,
     trading_fixture,
     trade_components_probe,
     trident_probe,

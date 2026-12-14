@@ -8,7 +8,7 @@
 use super::{
     Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
     goals::{
-        AnimalPanic, Breed, Cx, Float, Goal, LOOK, LookAtPlayer, MOVE, RandomLookAround, Stroll,
+        AnimalPanic, BrainLookAround, Breed, Cx, Float, Goal, LOOK, LookAtPlayer, MOVE, Stroll,
         Tempt, goal_clone,
     },
 };
@@ -46,6 +46,9 @@ pub struct State {
     /// `ArmadilloBallUp`: running, its peek timer and whether it saw the
     /// danger around last tick.
     ball_up: bool,
+    /// `ArmadilloBallUp`'s `Behavior.endTimestamp`: started at the mob's age
+    /// plus its 6000-tick duration, so `timedOut` once the age passes it.
+    ball_up_end: i64,
     next_peek: i32,
     danger_was_around: bool,
     /// Whether the PANIC activity was the active one after the last tick.
@@ -69,7 +72,8 @@ pub fn register(m: &mut Mob) {
     g.add(4, Idle(BabyFollowAdult::default()));
     g.add(5, Stroll::avoiding_water(1.0));
     g.add(6, LookAtPlayer::new(6.0));
-    g.add(7, RandomLookAround::default());
+    // ArmadilloAi: the brain's `RandomLookAround`, not the goal of that name.
+    g.add(7, BrainLookAround::new((150, 250), 30.0, 0.0, 0.0));
     // LivingEntity(): `makeBrain` after the yaw; then Armadillo(), after
     // `setCanFloat`, `scuteTime = pickNextScuteDropTime()`. All from the
     // armadillo's own random.
@@ -371,7 +375,7 @@ fn scared_by_someone(m: &Mob, w: &MobWorld) -> bool {
     let attacker =
         m.ai.last_hurt_by
             .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100);
-    if let Some(p) = &w.player
+    if let Some(p) = w.selected_player()
         && p.alive
         && !p.spectator
         && p.bounds.intersects(area)
@@ -410,8 +414,12 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
         roll_out(m, events);
     }
     if m.extra.armadillo.panic_activity && !m.extra.armadillo.ball_up && m.on_ground && !liquid(m) {
-        // ArmadilloBallUp.start.
+        // ArmadilloBallUp.start: `Behavior.tryStart` draws the duration from
+        // the level random even though 6000 cannot vary (`nextInt(1)` still
+        // advances the LCG), and ends it that many ticks on.
+        let _ = cx.level.random().next_int_bound(1);
         m.extra.armadillo.ball_up = true;
+        m.extra.armadillo.ball_up_end = i64::from(m.age) + BALL_UP_DURATION;
         roll_up(m, events);
     }
     if m.extra.armadillo.ball_up {
@@ -423,10 +431,13 @@ pub fn server_ai_step(m: &mut Mob, cx: &mut Cx) {
 fn liquid(m: &Mob) -> bool {
     m.fluids.in_water || m.fluids.in_lava
 }
+/// `ArmadilloBallUp`'s duration, in ticks (`ArmadilloAi`).
+const BALL_UP_DURATION: i64 = 6000;
 /// `ArmadilloBallUp.tickOrStop`.
 fn ball_up_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    if !scared(m) {
-        // canStillUse is false: stop.
+    // `Behavior.tickOrStop` stops on `timedOut` as on a failed `canStillUse`;
+    // `ArmadilloBallUp.stop` rolls out only when it cannot stay rolled up.
+    if !scared(m) || i64::from(m.age) > m.extra.armadillo.ball_up_end {
         m.extra.armadillo.ball_up = false;
         if !can_stay_rolled_up(m) {
             roll_out(m, events);
@@ -468,8 +479,8 @@ fn ball_up_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
 fn next_peek_timer(m: &mut Mob) -> i32 {
     animation_duration(SCARED) + m.random.next_int_between_inclusive(100, 400).unwrap_or(100)
 }
-/// `level.broadcastEntityEvent(body, 64)`; the sound is the client's
-/// `playLocalSound`, which the server plays for everyone here.
+/// `level.broadcastEntityEvent(body, 64)`. The server plays nothing: each
+/// client plays the peek sound from the event (`peek_sound`).
 fn peek(m: &mut Mob, events: &mut Vec<MobEvent>) {
     entity_event(m, 64);
     let at = [m.position.x, m.position.y, m.position.z];
@@ -478,13 +489,24 @@ fn peek(m: &mut Mob, events: &mut Vec<MobEvent>) {
         event: 64,
         at,
     });
-    events.push(MobEvent::Sound("entity.armadillo.peek", at, 1.0, 1.0));
 }
 /// `Armadillo.handleEntityEvent`: 64 is a peek.
 pub fn entity_event(m: &mut Mob, event: u8) {
     if event == 64 {
         m.extra.armadillo.peek_received = true;
     }
+}
+/// `Armadillo.handleEntityEvent(64)` on a client: `playLocalSound` of
+/// `ARMADILLO_PEEK` at the armadillo, 1.0 and 1.0, not distance-delayed.
+pub fn peek_sound(m: &Mob, event: u8) -> Option<MobEvent> {
+    (event == 64 && m.species() == Species::Armadillo).then(|| {
+        MobEvent::Sound(
+            "entity.armadillo.peek",
+            [m.position.x, m.position.y, m.position.z],
+            1.0,
+            1.0,
+        )
+    })
 }
 
 /// `Armadillo.tick`: the animation states on a client, the ball's head held
@@ -661,6 +683,127 @@ mod tests {
         m
     }
 
+    /// ArmadilloBallUp's peek sends only entity event 64; the sound is each
+    /// client's `Armadillo.handleEntityEvent` (#20923), so a vanilla server's
+    /// armadillo is heard and a Horizon server's isn't heard twice.
+    #[test]
+    fn a_peek_is_heard_from_the_event_on_the_client() {
+        let mut m = armadillo();
+        m.position = Vec3::new(1.0, 2.0, 3.0);
+        set_state(&mut m, SCARED);
+        let a = &mut m.extra.armadillo;
+        a.ball_up = true;
+        a.danger = 80;
+        a.danger_was_around = true;
+        a.next_peek = 1;
+        let mut events = Vec::new();
+        ball_up_tick(&mut m, &mut events);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, MobEvent::EntityEvent { event: 64, .. })),
+            "the server broadcasts the peek event"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, MobEvent::Sound(s, ..) if *s == "entity.armadillo.peek")),
+            "the server plays no peek sound itself"
+        );
+        let Some(MobEvent::Sound(name, at, volume, pitch)) = peek_sound(&m, 64) else {
+            panic!("event 64 plays the peek sound on the client");
+        };
+        assert_eq!(
+            (name, at, volume, pitch),
+            ("entity.armadillo.peek", [1.0, 2.0, 3.0], 1.0, 1.0)
+        );
+        assert!(peek_sound(&m, 63).is_none(), "only event 64 peeks");
+    }
+
+    /// `ArmadilloBallUp` lasts 6000 ticks (`Behavior.timedOut`): stopped at
+    /// the timeout it rolls out only when it cannot stay rolled up, so a
+    /// threatened armadillo past 6000 ticks that has just lost the ground
+    /// under it (here, water) unrolls instead of staying a ball.
+    #[test]
+    fn a_ball_up_that_times_out_rolls_out_only_when_it_cannot_stay_rolled_up() {
+        let mut m = armadillo();
+        set_state(&mut m, SCARED);
+        m.age = 100;
+        let a = &mut m.extra.armadillo;
+        a.ball_up = true;
+        a.ball_up_end = 100 + BALL_UP_DURATION;
+        a.danger = 80;
+        a.danger_was_around = true;
+        a.next_peek = 400;
+        // At the end tick itself `timedOut` is still false (`now > end`).
+        m.age = 100 + BALL_UP_DURATION as u32;
+        let mut events = Vec::new();
+        ball_up_tick(&mut m, &mut events);
+        assert!(m.extra.armadillo.ball_up, "still running at the end tick");
+        assert_eq!(state(&m), SCARED);
+        // One tick past: stopped, but a ball that can stay rolled up stays a
+        // ball (`ArmadilloBallUp.stop` rolls out only when it cannot).
+        m.age += 1;
+        ball_up_tick(&mut m, &mut events);
+        assert!(!m.extra.armadillo.ball_up, "timed out");
+        assert_eq!(state(&m), SCARED, "able to stay rolled up, still a ball");
+        // Running again past its end while it cannot stay rolled up (in
+        // water): the stop rolls it out.
+        m.extra.armadillo.ball_up = true;
+        m.fluids.in_water = true;
+        ball_up_tick(&mut m, &mut events);
+        assert!(!m.extra.armadillo.ball_up);
+        assert_eq!(state(&m), IDLE, "cannot stay rolled up, so it unrolls");
+    }
+
+    /// `Behavior.tryStart` draws the duration from the level random at every
+    /// start, made even when it cannot vary: `nextInt(6000 + 1 - 6000)` is
+    /// `nextInt(1)`, which still advances the LCG one primitive draw.
+    /// Starting `ArmadilloBallUp` consumes exactly that one draw from the
+    /// level stream (and no other level draw happens on that tick).
+    #[test]
+    #[ignore = "daily"]
+    fn a_started_ball_up_draws_the_duration_from_the_level_random() {
+        use horizon_core::random::RandomSource;
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:armadillo"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.on_ground = true;
+            let a = &mut m.extra.armadillo;
+            a.panic_activity = true;
+            a.danger = 80;
+            a.sensor = 5;
+            let mut test_level = crate::health::TestLevel::new(99);
+            let mut expected = test_level.random().clone();
+            let mut events = Vec::new();
+            {
+                let mut level = test_level.level();
+                server_ai_step(
+                    &mut m,
+                    &mut Cx {
+                        w,
+                        level: &mut level,
+                        events: &mut events,
+                    },
+                );
+            }
+            assert!(m.extra.armadillo.ball_up, "the ball-up started");
+            assert_eq!(
+                m.extra.armadillo.ball_up_end,
+                i64::from(m.age) + BALL_UP_DURATION,
+                "6000 ticks on"
+            );
+            // The level stream advanced by exactly the one duration draw.
+            assert_eq!(expected.next_int_bound(1), Ok(0));
+            assert_eq!(
+                test_level.random().next_int(),
+                expected.next_int(),
+                "one primitive level draw consumed at the start"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// Spider eyes are armadillo food. Rolled up, the click fails; a brush
     /// does not. Idle, food is left to `Animal.mobInteract`.
     #[test]
@@ -725,10 +868,11 @@ mod tests {
     fn run_goals(m: &mut Mob, w: &MobWorld, ticks: u32) -> Vec<MobEvent> {
         let mut events = Vec::new();
         let mut goals = std::mem::take(&mut m.ai.goals);
-        let mut lr = crate::mobs::world::level_random(0);
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
         let mut cx = Cx {
             w,
-            lr: &mut lr,
+            level,
             events: &mut events,
         };
         for _ in 0..ticks {
@@ -755,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn two_armadillos_in_love_make_a_baby() {
         // ArmadilloAi.initIdleActivity: AnimalMakeLove(ARMADILLO, 1.0), so two
         // armadillos fed spider eyes breed (#3512).
@@ -766,7 +911,7 @@ mod tests {
         for m in [&mut a, &mut b, &mut c] {
             m.extra.in_love = 600;
         }
-        let partner = [b.seen(None)];
+        let partner = [b.seen(None, &crate::items::Items::empty())];
         crate::mobs::world::with_test_world(&partner, |w, _| {
             let events = run_goals(&mut a, w, 80);
             assert!(
@@ -801,25 +946,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_baby_armadillo_follows_an_adult() {
         // BabyFollowAdult(5..16, 1.25) in the idle activity.
         let Some([mut baby, adult]) = real([[0.5, 64.0, 0.5], [8.5, 64.0, 0.5]]) else {
             return;
         };
         baby.extra.age = -24000;
-        crate::mobs::world::with_test_world(&[adult.seen(None)], |w, _| {
-            run_goals(&mut baby, w, 1);
-            assert!(baby.ai.goals.is_running("BabyFollowAdult"));
-            set_state(&mut baby, SCARED);
-            run_goals(&mut baby, w, 1);
-            assert!(
-                !baby.ai.goals.is_running("BabyFollowAdult"),
-                "not as a ball"
-            );
-        });
+        crate::mobs::world::with_test_world(
+            &[adult.seen(None, &crate::items::Items::empty())],
+            |w, _| {
+                run_goals(&mut baby, w, 1);
+                assert!(baby.ai.goals.is_running("BabyFollowAdult"));
+                set_state(&mut baby, SCARED);
+                run_goals(&mut baby, w, 1);
+                assert!(
+                    !baby.ai.goals.is_running("BabyFollowAdult"),
+                    "not as a ball"
+                );
+            },
+        );
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_baby_follows_only_adults_its_sensor_box_meets() {
         // NearestLivingEntitySensor.doTick: the entities whose boxes meet the baby's box inflated
         // by FOLLOW_RANGE (16). Both adults are within BabyFollowAdult's 17 blocks. The baby's box
@@ -831,31 +981,39 @@ mod tests {
                 return;
             };
             baby.extra.age = -24000;
-            crate::mobs::world::with_test_world(&[adult.seen(None)], |w, _| {
-                run_goals(&mut baby, w, 1);
-                assert_eq!(
-                    baby.ai.goals.is_running("BabyFollowAdult"),
-                    follows,
-                    "x = {x}"
-                );
-            });
+            crate::mobs::world::with_test_world(
+                &[adult.seen(None, &crate::items::Items::empty())],
+                |w, _| {
+                    run_goals(&mut baby, w, 1);
+                    assert_eq!(
+                        baby.ai.goals.is_running("BabyFollowAdult"),
+                        follows,
+                        "x = {x}"
+                    );
+                },
+            );
         }
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_baby_stays_when_the_adult_is_within_five_blocks() {
         // BabyFollowAdult: `!closerThan(adult, 5)`.
         let Some([mut baby, adult]) = real([[0.5, 64.0, 0.5], [4.5, 64.0, 0.5]]) else {
             return;
         };
         baby.extra.age = -24000;
-        crate::mobs::world::with_test_world(&[adult.seen(None)], |w, _| {
-            run_goals(&mut baby, w, 1);
-            assert!(!baby.ai.goals.is_running("BabyFollowAdult"));
-        });
+        crate::mobs::world::with_test_world(
+            &[adult.seen(None, &crate::items::Items::empty())],
+            |w, _| {
+                run_goals(&mut baby, w, 1);
+                assert!(!baby.ai.goals.is_running("BabyFollowAdult"));
+            },
+        );
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_tempted_baby_comes_closer_than_an_adult() {
         // ArmadilloAi.initIdleActivity: FollowTemptation is close enough at
         // 1 block for a baby and 2 for an adult.
@@ -865,10 +1023,11 @@ mod tests {
         baby.extra.age = -24000;
         crate::mobs::world::with_test_world(&[], |w, _| {
             let mut events = Vec::new();
-            let mut lr = crate::mobs::world::level_random(0);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
             let mut cx = Cx {
                 w,
-                lr: &mut lr,
+                level,
                 events: &mut events,
             };
             let mut tempt = ArmadilloTempt(Tempt::new(1.25, baby.kind.food.clone(), false));
@@ -898,7 +1057,7 @@ mod tests {
     #[test]
     fn a_rolled_up_armadillo_keeps_its_state_through_the_chunk_save() {
         use crate::entity_nbt::{mob_from_nbt, mob_to_nbt};
-        use horizon_world::nbt::Tag;
+        use horizon_core::nbt::Tag;
         fn armadillo_tag(state: Option<&str>) -> Tag {
             let mut fields = vec![
                 ("id", Tag::String("minecraft:armadillo".into())),
@@ -995,17 +1154,18 @@ mod panic_environmental_tests {
 mod armadillo_scute_time_tests {
     use crate::entity_nbt::mob_from_nbt_with_random;
     use crate::mobs::{Mob, MobType};
+    use horizon_core::nbt::Tag;
     use horizon_core::{
         geometry::Vec3,
-        random::{EntityRandom, LegacyRandom, RandomSource},
+        random::{LegacyRandom, RandomSource},
     };
-    use horizon_world::nbt::Tag;
     use std::{collections::HashMap, sync::Arc};
 
     /// #15784: `Armadillo`'s constructor draws `scuteTime` from its own random, and
     /// `readAdditionalSaveData` replaces it only with a saved `scute_time`. A load without the
     /// key keeps the constructor's draw (never 0, #12559) and draws nothing more.
     #[test]
+    #[ignore = "daily"]
     fn an_armadillo_loaded_without_scute_time_keeps_the_constructors_draw() {
         let ran = crate::mobs::world::with_test_world(&[], |_, all| {
             check(Arc::new(all.types["minecraft:armadillo"].clone()));
@@ -1018,7 +1178,7 @@ mod armadillo_scute_time_tests {
     fn check(armadillo: Arc<MobType>) {
         let types: HashMap<String, Arc<MobType>> =
             [("minecraft:armadillo".to_string(), armadillo.clone())].into();
-        let random = || EntityRandom::own(LegacyRandom::new(15_784));
+        let random = || horizon_core::random::EntityRandom::own(LegacyRandom::new(15_784));
         let built = Mob::with_random(1, armadillo, Vec3::ZERO, 0.0, random());
         assert!(
             (6000..12000).contains(&built.extra.egg_time),

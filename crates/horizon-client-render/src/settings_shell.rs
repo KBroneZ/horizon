@@ -254,6 +254,7 @@ pub(crate) fn page_tab(
     name: &str,
     (has, open, focused): (bool, bool, bool),
     cursor: (f32, f32),
+    draw_open_bg: bool,
 ) {
     let [px, py, pw, ph] = rect;
     crate::widgets::record(name, rect, has);
@@ -267,7 +268,7 @@ pub(crate) fn page_tab(
     if has {
         crate::widgets::target_as(rect, crate::widgets::Kind::Tab(open));
     }
-    if open {
+    if open && draw_open_bg {
         style::open_page(batch, atlas, rect);
     }
     let color = match (open || hover, has) {
@@ -340,10 +341,9 @@ pub(crate) fn search_field(
     }
 }
 
-/// The plate, with the open page's name (or the search's) over its list.
+/// The open page's name (or the search's) and rule, over its already-painted plate.
 pub(crate) fn plate(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, heading: &str) {
     let [px, py, pw, _] = cols.plate;
-    style::sheet(batch, atlas, cols.plate);
     let heading = Text::literal(style::fit(atlas, heading, pw - 24.0));
     batch.text_styled(atlas, &heading, px + 12.0, py + 10.0, style::WHITE, true);
     style::heading_rule(batch, atlas, [px + 8.0, py + 24.0, pw - 16.0, 1.0]);
@@ -455,6 +455,7 @@ pub(crate) fn slider_step(pos: f32, steps: Option<u32>, width: f32, forward: boo
 
 /// A setting's row as the screen reads it.
 pub(crate) struct RowView<'a> {
+    pub(crate) agent_id: Option<&'static str>,
     /// The whole caption ("Render Distance: 12 chunks"), for the narrator.
     pub(crate) label: &'a str,
     pub(crate) name: &'a str,
@@ -470,11 +471,14 @@ pub(crate) struct RowView<'a> {
     /// A key binding, drawn as a button rather than a value between arrows: whether it waits for
     /// its key.
     pub(crate) key: Option<bool>,
+    /// A short note beside the control, in the warning colour.
+    pub(crate) tag: Option<&'a str>,
 }
 
 /// A setting's row at `y`, its name on the left and its control on the right.
 pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view: &RowView) {
     let &RowView {
+        agent_id,
         label,
         name,
         value,
@@ -485,6 +489,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         focused,
         held,
         key,
+        tag,
     } = view;
     let rect = cols.row(y);
     let (tx, tw) = cols.track();
@@ -514,7 +519,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         },
         None => crate::widgets::Kind::Button,
     };
-    crate::widgets::record_as(label, rect, live, kind);
+    crate::widgets::record_with_id(agent_id, label, rect, live, kind);
     crate::widgets::narratable(|| {
         match (switch, slider) {
             (Some(on), _) => crate::widgets::Narratable::checkbox(name.to_owned(), on, rect, live),
@@ -539,6 +544,9 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
     } else {
         let value = value.unwrap_or_default();
         let vw = atlas.font.width(value);
+        // A warning tag takes its room from the name, before the control.
+        let tag = tag.filter(|_| live);
+        let tag_w = tag.map_or(0.0, |tag| atlas.font.width(tag) + 6.0);
         // Where the control starts, and the value's text for a slider at rest.
         let start = match (switch, slider) {
             (Some(_), _) => right - style::CONTROL_H,
@@ -577,8 +585,19 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
                 );
             }
         }
-        // The name, cut short before the control where a translation runs long.
-        let shown = Text::literal(style::fit(atlas, name, start - 6.0 - left));
+        if let Some(tag) = tag {
+            let tx = start - 6.0 - atlas.font.width(tag);
+            batch.text_styled(
+                atlas,
+                &Text::literal(tag.to_owned()),
+                tx,
+                ty,
+                style::warn(),
+                true,
+            );
+        }
+        // The name, cut short before the control and its tag where a translation runs long.
+        let shown = Text::literal(style::fit(atlas, name, start - 6.0 - tag_w - left));
         batch.text_styled(atlas, &shown, left, ty, color, true);
     }
     if focused {
@@ -706,7 +725,7 @@ fn pad_row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view:
     // The chip: the button's art, or its name where there is no art or nothing is bound.
     let art = glyph.filter(|g| pad_glyph::art(atlas, *g).is_some());
     let text = match glyph {
-        Some(g) => g.label().to_owned(),
+        Some(g) => g.text().into_owned(),
         None => lang::get(NOT_BOUND),
     };
     let inner = match art {
@@ -924,19 +943,34 @@ pub(crate) fn dock_note(
     atlas: &HudAtlas,
     cols: &Columns,
     text: String,
+    warning: Option<&str>,
     color: u32,
 ) {
     let [x, y, w, _] = cols.dock;
+    // A warning is its own first line, in the warning colour, so a long description cannot
+    // push it out of the strip.
+    let used = warning.is_some() as usize;
+    if let Some(warning) = warning {
+        let warning = style::fit(atlas, warning, w - 24.0);
+        batch.text_styled(
+            atlas,
+            &Text::literal(warning),
+            x + 12.0,
+            y + 20.0,
+            style::warn(),
+            true,
+        );
+    }
+    let room = cols.note_lines.saturating_sub(used);
     let lines = atlas.font.split(&Text::literal(text), w - 24.0);
-    let cut = lines.len() > cols.note_lines;
-    for (i, line) in lines.iter().take(cols.note_lines).enumerate() {
-        let marked =
-            (cut && i + 1 == cols.note_lines).then(|| Text::literal(cut_off(&line.plain())));
+    let cut = lines.len() > room;
+    for (i, line) in lines.iter().take(room).enumerate() {
+        let marked = (cut && i + 1 == room).then(|| Text::literal(cut_off(&line.plain())));
         batch.text_styled(
             atlas,
             marked.as_ref().unwrap_or(line),
             x + 12.0,
-            y + 20.0 + i as f32 * NOTE_LINE_H,
+            y + 20.0 + (used + i) as f32 * NOTE_LINE_H,
             color,
             true,
         );
@@ -1150,7 +1184,7 @@ impl Binding {
         match &self.shown {
             Shown::Key(text) => text.clone(),
             Shown::Pad { glyph, .. } => {
-                let name = glyph.map_or_else(|| lang::get(NOT_BOUND), |g| g.label().to_owned());
+                let name = glyph.map_or_else(|| lang::get(NOT_BOUND), |g| g.text().into_owned());
                 if self.shared.is_empty() {
                     name
                 } else {
@@ -1163,7 +1197,7 @@ impl Binding {
     /// button; `None` leaves the row's own description.
     fn note(&self, waiting: bool) -> Option<String> {
         match (&self.shown, waiting) {
-            (Shown::Pad { cancel, .. }, true) => Some(lang::tr(WAITING_PAD, &[&cancel.label()])),
+            (Shown::Pad { cancel, .. }, true) => Some(lang::tr(WAITING_PAD, &[&cancel.text()])),
             (Shown::Pad { glyph: None, .. }, false) => Some(lang::get(UNBOUND)),
             _ if !self.shared.is_empty() => Some(lang::tr(SHARED, &[&self.shared.join(", ")])),
             _ => None,
@@ -1194,6 +1228,7 @@ const RESET_INSET: f32 = 2.0;
 #[derive(Clone, Debug)]
 pub(crate) struct Row<R> {
     pub(crate) id: R,
+    pub(crate) agent_id: Option<&'static str>,
     pub(crate) name: String,
     pub(crate) value: Value,
     /// What it does: found by the search, and shown in the strip.
@@ -1207,11 +1242,18 @@ pub(crate) struct Row<R> {
     pub(crate) why: Option<String>,
     /// What it costs, beside its name in the strip.
     pub(crate) cost: Option<style::Cost>,
+    /// A note shown above its description in the strip, in the warning colour, so a choice
+    /// that draws less than it promises says why before the description runs out of lines.
+    pub(crate) warning: Option<String>,
+    /// A short tag beside its control, in the warning colour (for example why it needs a
+    /// restart).
+    pub(crate) tag: Option<String>,
 }
 impl<R> Row<R> {
     pub(crate) fn new(id: R, name: String, value: Value) -> Self {
         Self {
             id,
+            agent_id: None,
             name,
             value,
             about: String::new(),
@@ -1219,6 +1261,8 @@ impl<R> Row<R> {
             live: true,
             why: None,
             cost: None,
+            warning: None,
+            tag: None,
         }
     }
     pub(crate) fn about(mut self, about: String) -> Self {
@@ -1290,6 +1334,8 @@ pub(crate) struct Sheet<P, R> {
     pub(crate) name: String,
     /// What the page holds, in the strip while no row is pointed at.
     pub(crate) about: String,
+    /// A note above the page's description in the strip, in the warning colour.
+    pub(crate) warning: Option<String>,
     pub(crate) groups: Vec<Group<R>>,
     /// In the page list. A page out of it opens from a row that links to it (`Screen::link`),
     /// and the list lights the page that link was followed from.
@@ -1305,6 +1351,7 @@ impl<P, R> Sheet<P, R> {
             id,
             name,
             about,
+            warning: None,
             groups,
             listed: true,
             heading: None,
@@ -1457,7 +1504,18 @@ pub(crate) trait Hosted {
     /// it, as the arrow keys do, rather than press it.
     fn clicks_step(&mut self, on: bool);
     /// `waiting`: the binding the host waits on.
-    fn draw(
+    fn discard_draw(&mut self);
+    fn draw_background(
+        &mut self,
+        s: &Settings,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        in_world: bool,
+        waiting: Option<Capture>,
+    );
+    fn draw_contents(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32));
+    #[cfg(test)]
+    fn draw_test_frame(
         &mut self,
         s: &Settings,
         batch: &mut HudBatch,
@@ -1465,7 +1523,13 @@ pub(crate) trait Hosted {
         cursor: (f32, f32),
         in_world: bool,
         waiting: Option<Capture>,
-    );
+        phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
+    ) {
+        self.draw_background(s, batch, atlas, in_world, waiting);
+        phases(crate::screen_draw::RenderPhase::Background, batch);
+        self.draw_contents(batch, atlas, cursor);
+        phases(crate::screen_draw::RenderPhase::Foreground, batch);
+    }
     /// A press (or a drag with `drag`) at `at`.
     fn click(
         &mut self,
@@ -1507,9 +1571,6 @@ pub(crate) trait Hosted {
     fn typing(&self) -> bool;
     /// A key or the pad moved the focus away: the search field stops taking the keys.
     fn blur_search(&mut self);
-    /// Nothing has the focus: a touch moved off it, say.
-    #[allow(dead_code)] // For #11846's `OptionsUi::touch_start`, which cleared Graphics' focus.
-    fn clear_focus(&mut self);
     /// Text typed into the search field (the keyboard, a controller's on-screen keyboard).
     fn type_text(&mut self, text: &str);
     /// Ctrl+A/C/V/X in the search field.
@@ -1539,6 +1600,8 @@ struct PageOf<P> {
     name: String,
     /// What it holds.
     about: String,
+    /// A note shown above `about` in the warning colour.
+    warning: Option<String>,
     listed: bool,
     heading: Option<String>,
 }
@@ -1588,6 +1651,8 @@ pub(crate) struct Shell<S: Screen> {
     waiting: Option<Capture>,
     /// The rows as last built, and what for.
     built: Option<(Built<S::Page, S::Row>, Rc<View<S::Page, S::Row>>)>,
+    /// This frame's prepared view, consumed before the foreground hook.
+    frame_draw: Option<Rc<View<S::Page, S::Row>>>,
     /// The settings as the screen found them, for Undo (`Screen::undoes`), and whether it
     /// changed them since.
     before: Option<Box<Settings>>,
@@ -1604,6 +1669,10 @@ pub(crate) struct Shell<S: Screen> {
     /// The page list as last drawn: what a press or a key picks is what is on the screen (the
     /// collapsed row's arrows sit either side of a name as wide as the font draws it).
     drawn: Option<PageList<S::Page>>,
+    /// The last open tab and its y, for sliding the highlight when the tab changes.
+    lit_tab: Option<(S::Page, f32)>,
+    /// Active tab-highlight slide (`from_y`, `to_y`, `started_at`), cleared once settled.
+    tab_slide: Option<(f32, f32, std::time::Instant)>,
 }
 impl<S: Screen + Default> Default for Shell<S> {
     fn default() -> Self {
@@ -1623,6 +1692,7 @@ impl<S: Screen + Default> Default for Shell<S> {
             picked: None,
             waiting: None,
             built: None,
+            frame_draw: None,
             before: None,
             changed: false,
             focus_next: None,
@@ -1631,6 +1701,8 @@ impl<S: Screen + Default> Default for Shell<S> {
             path: Vec::new(),
             pending: false,
             drawn: None,
+            lit_tab: None,
+            tab_slide: None,
         }
     }
 }
@@ -1771,6 +1843,7 @@ impl<S: Screen> Shell<S> {
                 id: sheet.id,
                 name: sheet.name,
                 about: sheet.about,
+                warning: sheet.warning,
                 listed: sheet.listed,
                 heading: sheet.heading,
             });
@@ -1895,17 +1968,72 @@ impl<S: Screen> Shell<S> {
     fn places(&self, view: &View<S::Page, S::Row>) -> PageList<S::Page> {
         (self.drawn.clone()).unwrap_or_else(|| self.page_list(view, None))
     }
+    fn tab_tween() -> crate::hud_kit::motion::Tween {
+        let m = crate::menu_style::get().motion;
+        crate::hud_kit::motion::Tween::new(std::time::Duration::from_millis(m.ms), m.curve)
+    }
+    /// Tracks tab changes and returns the sliding highlight rect (snapped to GUI px) while in flight.
+    fn update_tab_slide(
+        &mut self,
+        list: &PageList<S::Page>,
+        clock: crate::hud_kit::motion::Clock,
+    ) -> Option<[f32; 4]> {
+        if style::vanilla_surfaces() || list.strip.is_some() {
+            self.tab_slide = None;
+            self.lit_tab = None;
+            return None;
+        }
+        let current = list.lit.and_then(|lit| {
+            list.places
+                .iter()
+                .find(|&&(p, _, part)| p == lit && part == Part::Tab)
+                .map(|&(p, rect, _)| (p, rect))
+        });
+        let Some((lit, rect)) = current else {
+            self.tab_slide = None;
+            self.lit_tab = None;
+            return None;
+        };
+        let tween = Self::tab_tween();
+        if let Some((prev_lit, prev_y)) = self.lit_tab {
+            if prev_lit != lit {
+                let start_y = self.tab_slide.map_or(prev_y, |(from_y, to_y, at)| {
+                    tween.lerp(clock, at, from_y, to_y)
+                });
+                if (start_y - rect[1]).abs() > 0.5 && !clock.still {
+                    self.tab_slide = Some((start_y, rect[1], clock.now));
+                } else {
+                    self.tab_slide = None;
+                }
+            } else if (prev_y - rect[1]).abs() > 0.5 {
+                self.tab_slide = None;
+            }
+        }
+        self.lit_tab = Some((lit, rect[1]));
+        let (from_y, to_y, at) = self.tab_slide?;
+        if tween.done(clock, at) {
+            self.tab_slide = None;
+            return None;
+        }
+        let y = tween.lerp(clock, at, from_y, to_y).round();
+        Some([rect[0], y, rect[2], rect[3]])
+    }
     /// The page list: each section's line, the collapsed row and each place to pick a page.
     fn draw_pages(
-        &self,
+        &mut self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
         view: &View<S::Page, S::Row>,
         list: &PageList<S::Page>,
         cursor: (f32, f32),
+        clock: crate::hud_kit::motion::Clock,
     ) {
         for (text, rect) in &list.headings {
             heading(batch, atlas, text, *rect);
+        }
+        let sliding = self.update_tab_slide(list, clock);
+        if let Some(slide_rect) = sliding {
+            style::open_page(batch, atlas, slide_rect);
         }
         if let Some((strip, shown)) = &list.strip {
             // The row's page is open: lit as the list's open page is.
@@ -1920,6 +2048,7 @@ impl<S: Screen> Shell<S> {
                 .find(|p| p.id == page)
                 .map(|p| p.name.clone())
         };
+        let draw_open_bg = sliding.is_none();
         for &(page, rect, part) in &list.places {
             let flags = (
                 self.has(page, view),
@@ -1932,7 +2061,7 @@ impl<S: Screen> Shell<S> {
                 Part::Tab | Part::Shown => name_of(page).unwrap_or_default(),
             };
             match (part, &list.strip) {
-                (Part::Tab, _) => page_tab(batch, atlas, rect, &name, flags, cursor),
+                (Part::Tab, _) => page_tab(batch, atlas, rect, &name, flags, cursor, draw_open_bg),
                 // The shown page's ring goes round the whole row, as a listed page's does.
                 (Part::Shown, Some((strip, _))) => {
                     strip_place(batch, atlas, (rect, strip.area), &name, flags, cursor)
@@ -2180,7 +2309,11 @@ impl<S: Screen> Shell<S> {
             .map(|text| if waits { format!("> {text} <") } else { text });
         let label = row.label(value.as_deref());
         let focused = self.shows_focus(Target::Row(row.id));
-        let hint = self.strip_text(row);
+        // The narrator hears the warning as part of the row's hint, as the strip shows it.
+        let hint = match row.warning.as_deref() {
+            Some(warning) => format!("{warning} {}", self.strip_text(row)),
+            None => self.strip_text(row),
+        };
         if let Value::Read(value) = &row.value {
             let view = (label.as_str(), row.name.as_str(), value.as_str());
             read_row(batch, atlas, cols, y, view, (hover, focused));
@@ -2206,6 +2339,7 @@ impl<S: Screen> Shell<S> {
             return;
         }
         let view = RowView {
+            agent_id: row.agent_id,
             label: &label,
             name: &row.name,
             value: value.as_deref(),
@@ -2222,6 +2356,7 @@ impl<S: Screen> Shell<S> {
             focused,
             held: self.dragging == Some(row.id),
             key: row.binding().map(|_| waits),
+            tag: row.tag.as_deref(),
         };
         self::row(batch, atlas, cols, y, &view);
         if row.live && matches!(row.value, Value::Choice(_)) {
@@ -2243,17 +2378,24 @@ impl<S: Screen> Shell<S> {
         let [x, y, w, _] = cols.dock;
         let left = x + DOCK_INSET;
         let top = y + DOCK_NAME_Y;
-        style::sheet(batch, atlas, cols.dock);
         let row = described.map(|i| &view.rows[i]);
         let why = row.and_then(|row| row.why.as_deref().filter(|_| !row.live));
         let said = row.map(|row| self.strip_text(row));
-        let (name, about) = match (row, &said) {
-            (Some(row), Some(said)) => (row.name.as_str(), why.unwrap_or(said)),
+        let (name, about, warning) = match (row, &said) {
+            (Some(row), Some(said)) => (
+                row.name.as_str(),
+                why.unwrap_or(said),
+                row.warning.as_deref(),
+            ),
             _ => {
                 let Some(page) = view.pages.iter().find(|p| Some(p.id) == current) else {
                     return;
                 };
-                (page.name.as_str(), page.about.as_str())
+                (
+                    page.name.as_str(),
+                    page.about.as_str(),
+                    page.warning.as_deref(),
+                )
             }
         };
         match row.and_then(|row| row.cost) {
@@ -2273,28 +2415,36 @@ impl<S: Screen> Shell<S> {
             }
         }
         // Labelled for the widget tree: what the strip says is what a test or an agent reads.
-        crate::widgets::record(about, cols.dock, false);
+        // The warning is part of it, even though it is drawn on a line of its own.
+        let recorded = match warning {
+            Some(warning) => format!("{warning} {about}"),
+            None => about.to_owned(),
+        };
+        crate::widgets::record(&recorded, cols.dock, false);
         let color = if why.is_some() {
             style::muted()
         } else {
             style::GREY
         };
-        dock_note(batch, atlas, cols, about.to_owned(), color);
+        dock_note(batch, atlas, cols, about.to_owned(), warning, color);
     }
 }
 impl<S: Screen + Default> Hosted for Shell<S> {
     fn open(&mut self) {
         *self = Self::default();
     }
-    fn draw(
+    fn discard_draw(&mut self) {
+        self.frame_draw = None;
+    }
+    fn draw_background(
         &mut self,
         s: &Settings,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
-        cursor: (f32, f32),
         in_world: bool,
         waiting: Option<Capture>,
     ) {
+        self.frame_draw = None;
         self.waiting = waiting;
         self.keep(s);
         let size = (batch.width, batch.height);
@@ -2321,10 +2471,24 @@ impl<S: Screen + Default> Hosted for Shell<S> {
         }
         let cols = view.cols;
         backdrop(batch, atlas, in_world);
+        style::sheet(batch, atlas, cols.plate);
+        style::sheet(batch, atlas, cols.dock);
+        self.frame_draw = Some(view);
+    }
+    fn draw_contents(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, cursor: (f32, f32)) {
+        let view = self
+            .frame_draw
+            .take()
+            .expect("shell background before contents");
+        let cols = view.cols;
         let current = self.current(&view);
         self::mark(batch, atlas, &cols, &lang::get(self.screen.title()));
         let pages = self.page_list(&view, Some(atlas));
-        self.draw_pages(batch, atlas, &view, &pages, cursor);
+        let clock = crate::hud_kit::motion::Clock::new(
+            std::time::Instant::now(),
+            crate::random_source::still(),
+        );
+        self.draw_pages(batch, atlas, &view, &pages, cursor, clock);
         side_lines(batch, atlas, &cols, pages.used, &self.screen.side());
         self.drawn = Some(pages);
         let focused = self.focus == Some(Target::Search);
@@ -2685,10 +2849,6 @@ impl<S: Screen + Default> Hosted for Shell<S> {
         if self.typing() {
             self.focus = None;
         }
-    }
-    fn clear_focus(&mut self) {
-        self.focus = None;
-        self.can_change_value = false;
     }
     fn type_text(&mut self, text: &str) {
         if !text.is_empty() {

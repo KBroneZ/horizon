@@ -81,7 +81,7 @@ class RealWorkspaceTests(unittest.TestCase):
     def test_horizon_client_lib_is_built_from_horizon_clients_files(self):
         chosen = self.workspace.scope(["crates/horizon-client/src/game/x.rs"])
         self.assertLessEqual({"horizon-client", "horizon-client-lib", "horizon-client-core"}, chosen)
-        self.assertNotIn("horizon-server", chosen)
+        self.assertNotIn("horizon-release-sign", chosen)
         self.assertIn("horizon-client-lib", self.workspace.scope(["crates/horizon-client/tests/lan_bot.rs"]))
 
     def test_every_reader_names_a_package_and_a_path_in_the_tree(self):
@@ -107,7 +107,8 @@ class RealWorkspaceTests(unittest.TestCase):
         found = reads(self.workspace)
         self.assertIn("crates/horizon-client/assets/horizon/lang", found["horizon-client-core"])
         self.assertIn("docs/api/server-reference.md", found["horizon-server"])
-        self.assertIn("crates/horizon-core", found["horizon-world"])
+        self.assertIn("research-lock.json", found["horizon-prepare"])
+        self.assertNotIn("crates/horizon-core", found.get("horizon-world", {}))
         self.assertIn("crates", found["horizon-client-core"])
 
 

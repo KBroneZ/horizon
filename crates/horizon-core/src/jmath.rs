@@ -39,66 +39,140 @@ pub fn round_f32(a: f32) -> i32 {
     // Below that it rounds to within 2^-30 of 1/2, whose floor is 0 as the
     // exact sum's is; above it the cast saturates either way. The cast also
     // maps NaN to 0.
-    (f64::from(a) + 0.5).floor() as i32
+    (f64::from(a) + 0.5).floor_i32()
 }
+
+/// `Mth.floor` in a couple of instructions, where `f64::floor` is a libm call: `(int) Math.floor`
+/// as the game writes it at every block position, fluid and collision cell.
+///
+/// A baseline x86-64 build has no `roundsd` (it needs SSE4.1), so `f64::floor` becomes a call into
+/// libm on the shipped binaries. Truncating to an integer and stepping down for a negative
+/// fraction is the same value without the call, tens of times per entity per tick.
+///
+/// Exact for every input: it mirrors Java's saturating `(int) Math.floor`, `NaN` and the
+/// out-of-range ends included, which `floor_tests` checks against the standard library.
+#[inline]
+pub fn floor_i32(value: f64) -> i32 {
+    // Truncate, then step down when the value was below the truncation. Both casts saturate, so
+    // the step down saturates too: below `i32::MIN` stays `i32::MIN`. Written as arithmetic on the
+    // comparison's bit, not as a branch: a mob's coordinates are not predictable, and a
+    // mispredicted step costs more than the call this replaces.
+    let truncated = value as i32;
+    truncated.saturating_sub(i32::from(value < f64::from(truncated)))
+}
+
+/// [`floor_i32`] as a method, so `x.floor_i32()` reads where `x.floor() as i32` did.
+pub trait Floor {
+    /// `Mth.floor` of this value: see [`floor_i32`].
+    fn floor_i32(self) -> i32;
+    /// `Math.floor` of this value as an `i64` (`x.floor() as i64`): see [`floor_i64`].
+    fn floor_i64(self) -> i64;
+    /// `Mth.ceil` of this value (`x.ceil() as i32`): see [`ceil_i32`].
+    fn ceil_i32(self) -> i32;
+}
+
+impl Floor for f64 {
+    #[inline]
+    fn floor_i32(self) -> i32 {
+        floor_i32(self)
+    }
+
+    #[inline]
+    fn floor_i64(self) -> i64 {
+        floor_i64(self)
+    }
+
+    #[inline]
+    fn ceil_i32(self) -> i32 {
+        ceil_i32(self)
+    }
+}
+
+/// `Math.floor` as an `i64` (`x.floor() as i64`), without the libm call: see [`floor_i32`].
+#[inline]
+pub fn floor_i64(value: f64) -> i64 {
+    let truncated = value as i64;
+    truncated.saturating_sub(i64::from(value < truncated as f64))
+}
+
+/// `Mth.ceil` (`(int) Math.ceil`), without the libm call: truncate, then step up when the value
+/// was above the truncation, saturating as the Java cast does with `NaN` at 0.
+#[inline]
+pub fn ceil_i32(value: f64) -> i32 {
+    let truncated = value as i32;
+    truncated.saturating_add(i32::from(value > f64::from(truncated)))
+}
+
+/// Which platform's `Math` behaviour this build follows: AArch64 first, then
+/// Windows, then the platform libm on every remaining target. Fixed at
+/// compile time; every operation below that differs by platform reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// HotSpot on AArch64: fdlibm with fused multiply-adds for `sin`/`cos`.
+    Aarch64,
+    /// Windows: correctly rounded `sin`, `cos` and `log`.
+    Windows,
+    /// The platform libm.
+    Libm,
+}
+
+/// The platform this build follows.
+pub const PLATFORM: Platform = if cfg!(target_arch = "aarch64") {
+    Platform::Aarch64
+} else if cfg!(windows) {
+    Platform::Windows
+} else {
+    Platform::Libm
+};
 
 /// Java `sin`.
 pub fn sin(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        aarch64::sin(x)
-    } else if cfg!(windows) {
-        exact::sin(x)
-    } else {
-        x.sin()
+    match PLATFORM {
+        Platform::Aarch64 => aarch64::sin(x),
+        Platform::Windows => exact::sin(x),
+        Platform::Libm => x.sin(),
     }
 }
 
 /// Java `cos`.
 pub fn cos(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        aarch64::cos(x)
-    } else if cfg!(windows) {
-        exact::cos(x)
-    } else {
-        x.cos()
+    match PLATFORM {
+        Platform::Aarch64 => aarch64::cos(x),
+        Platform::Windows => exact::cos(x),
+        Platform::Libm => x.cos(),
     }
 }
 
 /// Java `tan`.
 pub fn tan(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        libm::tan(x)
-    } else {
-        x.tan()
+    match PLATFORM {
+        Platform::Aarch64 => libm::tan(x),
+        Platform::Windows | Platform::Libm => x.tan(),
     }
 }
 
 /// Java `exp`.
 pub fn exp(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        libm::exp(x)
-    } else {
-        x.exp()
+    match PLATFORM {
+        Platform::Aarch64 => libm::exp(x),
+        Platform::Windows | Platform::Libm => x.exp(),
     }
 }
 
 /// Java `log`.
 pub fn log(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        fdlibm::log(x)
-    } else if cfg!(windows) {
-        exact::log(x)
-    } else {
-        x.ln()
+    match PLATFORM {
+        Platform::Aarch64 => fdlibm::log(x),
+        Platform::Windows => exact::log(x),
+        Platform::Libm => x.ln(),
     }
 }
 
 /// Java `log10`.
 pub fn log10(x: f64) -> f64 {
-    if cfg!(target_arch = "aarch64") {
-        fdlibm::log10(x)
-    } else {
-        x.log10()
+    match PLATFORM {
+        Platform::Aarch64 => fdlibm::log10(x),
+        Platform::Windows | Platform::Libm => x.log10(),
     }
 }
 
@@ -109,10 +183,9 @@ pub fn pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
     }
-    if cfg!(target_arch = "aarch64") {
-        libm::pow(x, y)
-    } else {
-        x.powf(y)
+    match PLATFORM {
+        Platform::Aarch64 => libm::pow(x, y),
+        Platform::Windows | Platform::Libm => x.powf(y),
     }
 }
 
@@ -959,5 +1032,65 @@ mod tests {
         // NaN payloads may differ, so only NaN-ness is checked.
         assert!(super::atan2(f64::NAN, 1.0).is_nan());
         assert!(super::atan2(1.0, f64::NAN).is_nan());
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::Floor;
+
+    /// It answers what `x.floor() as i32` answers, for every input: the halves, `-0.0`, the
+    /// magnitudes where an f64 stops having a fraction, the saturating ends and NaN.
+    #[test]
+    fn floor_i32_matches_the_standard_library_everywhere() {
+        let samples = [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            1e-300,
+            -1e-300,
+            2f64.powi(52),
+            -2f64.powi(52),
+            2f64.powi(52) + 1.0,
+            2f64.powi(53),
+            1e300,
+            -1e300,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            i32::MAX as f64,
+            i32::MIN as f64,
+            i32::MAX as f64 + 0.5,
+            i32::MIN as f64 - 0.5,
+        ];
+        for &v in &samples {
+            assert_eq!(v.floor_i32(), v.floor() as i32, "floor_i32 {v}");
+            assert_eq!(v.floor_i64(), v.floor() as i64, "floor_i64 {v}");
+            assert_eq!(v.ceil_i32(), v.ceil() as i32, "ceil_i32 {v}");
+        }
+        // A deterministic sweep of bit patterns, NaN payloads excluded (they are not
+        // `Math.floor`'s business and the two may quiet them differently).
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v = f64::from_bits(state);
+            if v.is_nan() {
+                continue;
+            }
+            assert_eq!(v.floor_i32(), v.floor() as i32, "floor_i32 {v:?}");
+            assert_eq!(v.floor_i64(), v.floor() as i64, "floor_i64 {v:?}");
+            assert_eq!(v.ceil_i32(), v.ceil() as i32, "ceil_i32 {v:?}");
+        }
     }
 }

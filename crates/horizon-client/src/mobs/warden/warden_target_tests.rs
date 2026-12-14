@@ -23,7 +23,7 @@ fn zombie(id: u32, invulnerable: bool) -> Seen {
     kind.species = Species::Zombie;
     let mut m = Mob::new(id, Arc::new(kind), Vec3::new(2.5, 64.0, 0.5), 0.0);
     m.invulnerable_flag = invulnerable;
-    m.seen(None)
+    m.seen(None, &crate::items::Items::empty())
 }
 
 fn dig_cooldown(m: &mut Mob) -> i64 {
@@ -36,6 +36,7 @@ fn dig_cooldown(m: &mut Mob) -> i64 {
 /// "passenger or leashed"), so a `/summon`ed warden called Bob digs down and
 /// is gone.
 #[test]
+#[ignore = "daily"]
 fn only_a_persistent_or_leashed_warden_keeps_its_dig_cooldown() {
     let ran = with_test_world(&[], |w, types| {
         // What a warden holds a few ticks into its dig cooldown.
@@ -57,13 +58,14 @@ fn only_a_persistent_or_leashed_warden_keeps_its_dig_cooldown() {
             assert_eq!(dig_cooldown(&mut m), ttl, "{what} warden");
         }
     });
-    let _ = ran;
+    assert!(ran, "vanilla data is missing");
 }
 
 /// `Warden.canTargetEntity`: `!isAlliedTo(entity) && !entity.isInvulnerable()`.
 /// A warden on a player's team leaves that player and its other allies alone,
 /// and it never hunts an invulnerable mob.
 #[test]
+#[ignore = "daily"]
 fn the_warden_leaves_its_allies_and_invulnerable_mobs_alone() {
     let mut board = Scoreboard::default();
     board.add_team("t");
@@ -112,12 +114,13 @@ fn the_warden_leaves_its_allies_and_invulnerable_mobs_alone() {
                 "an invulnerable mob"
             );
         });
-    let _ = ran;
+    assert!(ran, "vanilla data is missing");
 }
 
 /// `Warden.VibrationUser.canReceiveVibration` through `isAlliedTo`: a team
 /// mate's vibration is not one the warden hears, so it never angers at it.
 #[test]
+#[ignore = "daily"]
 fn an_allied_vibration_is_not_heard() {
     let mut board = Scoreboard::default();
     board.add_team("t");
@@ -131,7 +134,7 @@ fn an_allied_vibration_is_not_heard() {
     let ran = with_test_world(&[], |w, types| {
         let m = warden_mob(types, 1);
         let ctx = Context {
-            source: Some(Who::Mob(2)),
+            source: Some(Who::Mob(2).into()),
             living: true,
             targetable: true,
             ..Context::default()
@@ -149,5 +152,56 @@ fn an_allied_vibration_is_not_heard() {
         let none = heard_by(ctx, &Teams::default(), m.id);
         assert!(can_receive_vibration(&m, 0, &none));
     });
-    let _ = ran;
+    assert!(ran, "vanilla data is missing");
+}
+
+/// `Warden.getTarget` (`Mob.getTargetFromBrain` via `asValidTarget`): a
+/// stored attack target `canTargetEntity` refuses - here an invulnerable
+/// zombie - reads as `None`, and the failed read leaves the memory slot
+/// untouched (only `StopAttackingIfTargetInvalid` erases it).
+/// `getAngerLevel` asks that validated target, so it falls back to the
+/// highest anger rather than the refused target's own.
+#[test]
+#[ignore = "daily"]
+fn an_invulnerable_stored_target_reads_as_none_and_the_slot_survives() {
+    let others = [zombie(2, true), zombie(3, false)];
+    let ran = with_test_world(&others, |w, types| {
+        let mut m = warden_mob(types, 1);
+        warden_brain::mem(&mut m).attack_target.set(Who::Mob(3));
+        assert_eq!(
+            valid_brain_target(&m, w),
+            Some(Who::Mob(3)),
+            "a targetable stored target"
+        );
+        warden_brain::mem(&mut m).attack_target.set(Who::Mob(2));
+        assert_eq!(
+            valid_brain_target(&m, w),
+            None,
+            "an invulnerable stored target"
+        );
+        assert_eq!(
+            brain_target(&m),
+            Some(Who::Mob(2)),
+            "the refused read keeps the stored target"
+        );
+        assert!(warden_brain::mem(&mut m).attack_target.present());
+        // The refused target carries little anger; another suspect carries
+        // enough to be angry. `getAngerLevel` reads the validated target,
+        // so it falls back to that highest anger, keeping the slot intact.
+        let anger = m.extra.warden.as_mut().unwrap();
+        anger.anger.increase(Who::Mob(2), 10);
+        anger.anger.increase(Who::Mob(3), 90);
+        assert_eq!(
+            anger_level(&m),
+            AngerLevel::Calm,
+            "the raw stored target's own anger"
+        );
+        assert_eq!(
+            anger_level_in(&m, w),
+            AngerLevel::Angry,
+            "the highest anger, the validated target being none"
+        );
+        assert_eq!(brain_target(&m), Some(Who::Mob(2)));
+    });
+    assert!(ran, "vanilla data is missing");
 }

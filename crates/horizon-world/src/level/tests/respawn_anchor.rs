@@ -18,18 +18,24 @@ impl World<'_> {
             f64::from(pos.y) + 0.5,
             f64::from(pos.z),
         );
+        let state = self.level.block_state(pos);
         self.f.behaviours.use_without_item(
             &mut self.level,
             &mut self.ticks,
-            pos,
-            Direction::North,
-            hit,
+            state,
+            horizon_core::geometry::BlockHit {
+                block: pos,
+                direction: Direction::North,
+                location: hit,
+                inside: false,
+            },
             player,
         )
     }
 }
 
 #[test]
+#[ignore = "daily"]
 fn glowstone_charges_a_respawn_anchor_up_to_four() {
     // RespawnAnchorBlock.useItemOn: glowstone on an anchor below 4 charges
     // charges it and the click ends (SUCCESS), so no glowstone is placed (#3034).
@@ -55,6 +61,7 @@ fn glowstone_charges_a_respawn_anchor_up_to_four() {
 }
 
 #[test]
+#[ignore = "daily"]
 fn a_click_on_your_own_respawn_anchor_does_not_swing() {
     // RespawnAnchorBlock.useWithoutItem: an anchor that is already the
     // player's respawn point answers CONSUME, whose swing source is NONE, so

@@ -1,18 +1,4 @@
 //! Template pools, pool elements and JigsawPlacement.
-use super::{
-    BoundingBox, LazyTemplate, Mirror, Rotation, StructureResources, StructureTemplate,
-    processor::{PlaceSettings, Processor, ProcessorList, place_in_world},
-};
-use crate::{
-    heightmap::HeightmapType,
-    nbt::{Compound, Tag},
-    worldgen::{
-        DecodeError,
-        block_feature::FeatureBlockBindings,
-        feature::FeatureWorld,
-        placement::{PlacementContext, PlacementQueryError},
-    },
-};
 use horizon_core::{
     geometry::Direction,
     position::BlockPos,
@@ -24,6 +10,25 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock, RwLock},
+};
+use {
+    super::{
+        LazyTemplate, Mirror, Rotation, StructureResources, StructureTemplate,
+        processor::{PlaceSettings, Processor, ProcessorList, place_in_world},
+    },
+    horizon_core::bounding_box::BoundingBox,
+};
+use {
+    crate::{
+        heightmap::HeightmapType,
+        worldgen::{
+            DecodeError,
+            block_feature::FeatureBlockBindings,
+            feature::FeatureWorld,
+            placement::{PlacementContext, PlacementQueryError},
+        },
+    },
+    horizon_core::nbt::{Compound, Tag},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,7 +345,8 @@ impl PoolElement {
         }
     }
 }
-/// StructureTemplate.getJigsaws: palette chosen by a position-seeded random.
+/// `StructureTemplate.getJigsaws`: palette chosen by a position-seeded random.
+/// Connector states use plain `BlockState.rotate`, not the placement-only rotate Part.
 fn template_jigsaws<'a>(
     resources: &StructureResources,
     template: &'a StructureTemplate,
@@ -362,6 +368,7 @@ fn template_jigsaws<'a>(
         .iter()
         .map(|j| {
             let relative = StructureTemplate::transform(j.info.pos, Mirror::None, rotation, [0; 3]);
+            let pos = std::array::from_fn(|i| relative[i] + position[i]);
             let state = resources.transforms.rotate(j.info.state, rotation);
             let orientation = resources
                 .registry
@@ -370,7 +377,7 @@ fn template_jigsaws<'a>(
                 .unwrap_or_default();
             let (front, top) = orientation.split_once('_').unwrap_or(("north", "up"));
             Jigsaw {
-                pos: std::array::from_fn(|i| relative[i] + position[i]),
+                pos,
                 front: direction(front),
                 top: direction(top),
                 rollable: j.rollable,
@@ -429,10 +436,10 @@ impl Pool {
     /// YUNG's API's pick: `nextInt` of the entries' total weight, walked in
     /// `order` (indices into `raw`); the entry that takes it below zero.
     fn weighted(&self, order: &[usize], random: &mut impl RandomSource) -> Option<usize> {
-        let total: i32 = order.iter().map(|&i| self.raw[i].1).sum();
-        let mut pick = random.next_int_bound(total).ok()?;
+        let total: i64 = order.iter().map(|&i| i64::from(self.raw[i].1)).sum();
+        let mut pick = crate::worldgen::weighted::draw(total, random)?;
         order.iter().position(|&i| {
-            pick -= self.raw[i].1;
+            pick -= i64::from(self.raw[i].1);
             pick < 0
         })
     }
@@ -664,12 +671,9 @@ impl PoolPiece {
             })
             .collect::<Result<_, DecodeError>>()?;
         Ok(Self {
-            element: Arc::new(PoolElement::decode(
-                &v["pool_element"],
-                resources,
-                bindings,
-                None,
-            )?),
+            element: resources.saved_element(&v["pool_element"], |element| {
+                PoolElement::decode(element, resources, bindings, None)
+            })?,
             position: [int(v, "PosX")?, int(v, "PosY")?, int(v, "PosZ")?],
             ground_level_delta: int(v, "ground_level_delta")?,
             rotation,
@@ -1509,6 +1513,86 @@ impl Placer<'_, '_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wide_weights_jigsaw() {
+        use horizon_core::random::LegacyRandom;
+        for weights in [[1, 1, 1], [0, 2, 5], [7, 0, 1]] {
+            for seed in -20..20 {
+                let mut old = LegacyRandom::new(seed);
+                let mut new = old.clone();
+                let small = pool(&weights.map(|w| (w, json!({}))));
+                let mut at = old.next_int_bound(weights.iter().sum()).unwrap();
+                let expected = weights.iter().position(|w| {
+                    at -= w;
+                    at < 0
+                });
+                assert_eq!(small.weighted(&[0, 1, 2], &mut new), expected);
+                assert_eq!(new.next_long(), old.next_long());
+            }
+        }
+        let mut p = pool(&[(1, json!({})), (1, json!({})), (1, json!({}))]);
+        for (_, weight) in &mut Arc::get_mut(&mut p).unwrap().raw {
+            *weight = i32::MAX;
+        }
+        for seed in 0..30 {
+            assert!(
+                p.weighted(
+                    &[0, 1, 2],
+                    &mut horizon_core::random::LegacyRandom::new(seed)
+                )
+                .is_some()
+            );
+        }
+    }
+
+    /// Saved pieces naming the same pool element share one decoded copy; a different one gets
+    /// its own.
+    #[test]
+    fn saved_pieces_share_their_pool_element() {
+        use crate::registry::BlockRegistry;
+        use crate::worldgen::block_feature::FeatureBlockBindings;
+        let (mut tag, _) = horizon_core::nbt::parse_snbt(
+            r#"{DataVersion:0,states:[{id:"minecraft:air"},{id:"minecraft:cave_air"},
+            {id:"minecraft:void_air"}],defaults:{"minecraft:air":0,"minecraft:cave_air":1,
+            "minecraft:void_air":2}}"#,
+        )
+        .unwrap();
+        *tag.get_mut("DataVersion").unwrap() = horizon_core::nbt::Tag::Int(crate::DATA_VERSION);
+        let registry = Box::leak(Box::new(BlockRegistry::from_nbt(&tag).unwrap()));
+        let resources = StructureResources::new(
+            registry,
+            Default::default(),
+            std::path::Path::new("unused"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let bindings = FeatureBlockBindings::new(registry, BTreeSet::new()).unwrap();
+        let piece = |location: &str, x: i32| {
+            let saved = json!({
+                "pool_element": {
+                    "element_type": "minecraft:single_pool_element",
+                    "location": location,
+                    "processors": {"processors": []},
+                    "projection": "rigid",
+                },
+                "PosX": x, "PosY": 64, "PosZ": 0,
+                "rotation": "NONE",
+                "ground_level_delta": 1,
+                "BB": [x, 64, 0, x + 4, 68, 4],
+                "junctions": [],
+            });
+            PoolPiece::from_saved(&saved, &resources, &bindings).unwrap()
+        };
+        let (house, same_house, farm) = (
+            piece("minecraft:village/plains/houses/a", 0),
+            piece("minecraft:village/plains/houses/a", 32),
+            piece("minecraft:village/plains/houses/b", 0),
+        );
+        assert!(Arc::ptr_eq(&house.element, &same_house.element));
+        assert!(!Arc::ptr_eq(&house.element, &farm.element));
+        assert_eq!(same_house.position, [32, 64, 0]);
+    }
 
     /// A pool of empty elements, told apart by identity, with these limits.
     fn pool(entries: &[(i32, Value)]) -> Arc<Pool> {

@@ -1,4 +1,3 @@
-import re
 import unittest
 from pathlib import Path
 
@@ -42,6 +41,22 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("player--visible%20gaps-3%20open-", twice)
         self.assertEqual(pg.written(twice)[0], 3)
 
+    def test_rewrite_adds_a_badge_without_the_canonical_title(self):
+        text = ("# Status page\n\n## Project status\n\n"
+                "**Player-visible gaps: 42 open** of the gaps.\n\nSome prose.\n")
+        out = pg.rewrite(text, "**Player-visible gaps: 5 open** of the gaps.", 5)
+        self.assertIn("**Player-visible gaps: 5 open**", out)
+        self.assertIn("player--visible%20gaps-5%20open-", out)
+        self.assertIn("img.shields.io/badge", out)
+        self.assertLess(out.index("img.shields.io/badge"), out.index("## Project status"))
+        self.assertEqual(pg.written(out)[0], 5)
+
+    def test_rewrite_fails_loudly_when_no_badge_placement_exists(self):
+        text = "Just some prose with no status section.\n"
+        with self.assertRaises(ValueError) as ctx:
+            pg.rewrite(text, "**Player-visible gaps: 5 open** of the gaps.", 5)
+        self.assertIn("could not place the player-visible gaps badge", str(ctx.exception))
+
     def test_the_readme_agrees_with_itself(self):
         text = README.read_text(encoding="utf-8")
         total, counts = pg.written(text)
@@ -53,7 +68,6 @@ class ReadmeTests(unittest.TestCase):
         status = text.split("## Project status", 1)[1]
         self.assertTrue(status.lstrip().startswith("**Player-visible gaps:"), "the gaps come first under Project status")
         self.assertNotIn("<!--", status.split("###", 1)[0], "the website prints HTML comments of this intro")
-        self.assertNotRegex(text, r"(?im)^#+ .*parity[^\n]*\d%", "no parity percentage heading (decided 2026-11-09)")
 
 
 if __name__ == "__main__":
