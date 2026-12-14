@@ -480,7 +480,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "daily"]
     fn benchmark_reports_need_their_own_consent() {
         let home = home("benchmark");
         // As the engine sends it (`Report::for_upload`): dated to the day, no label.

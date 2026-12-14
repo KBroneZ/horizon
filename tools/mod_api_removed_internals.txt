@@ -229,3 +229,6 @@ horizon_client::game::campfire::Game<'_>::campfire_result_enabled  kind=method  
 horizon_client_render::gfx::MeshFacts<'_>::translucent  kind=field  #20493
 horizon_client::game::recipe_book::CHECK_REFRESHES  #22539
 horizon_client::game::recipe_book::CheckAnswer::refreshes  kind=field  #22539
+horizon_client_lib::telemetry::Session  #15384
+horizon_telemetry::payload::SlowFrames  #15384
+horizon_telemetry::payload::Timings  #15384

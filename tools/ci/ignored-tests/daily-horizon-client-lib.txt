@@ -500,7 +500,6 @@ horizon-client-lib server_packs::download::tests::a_wrong_hash_a_dead_url_and_a_
 horizon-client-lib server_packs::download::tests::the_queue_logs_each_download lib daily network
 horizon-client-lib server_perf::tests::sampled::a_sampled_capture_reads_back_with_the_entity_shares_of_the_work lib daily slow
 horizon-client-lib structure_blocks::tests::declared_structure_entities_keep_template_payload_not_template_type lib daily child-process
-horizon-client-lib telemetry::tests::benchmark_reports_need_their_own_consent_and_go_dated_to_the_day lib daily child-process
 horizon-client-lib ticket_levels::tests::grid_matches_the_map lib daily slow
 horizon-client-lib ticket_levels::tiled_tests::tiles_match_scalar_levels_with_overlaps_and_portals lib daily slow
 horizon-client-lib title::tests::f5_reloads_the_server_list lib daily network
