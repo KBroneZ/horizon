@@ -47,18 +47,9 @@ impl super::Game<'_> {
         self.turn.widgets = widgets::take();
     }
 
-    /// This game's GUI scale is the one in force.
-    pub(super) fn set_turn_gui_scale(&self) {
-        horizon_client::hud::GUI_SCALE.store(
-            self.settings.gui_scale,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
     /// This game's turn starts: its options file, its seat and its own buttons and focus
     /// targets are the ones in force.
     pub(super) fn run_turn(&mut self) {
-        self.set_turn_gui_scale();
         widgets::put(std::mem::take(&mut self.turn.widgets));
         set_options(self.turn.options.clone());
         horizon_hooks::engine::set_seat(self.turn.seat - 1);
