@@ -99,7 +99,7 @@ fn classified_key(key: &str) -> Option<bool> {
         "horizon.multiplayer.invalid_address",
         "horizon.multiplayer.incoming_too_large",
         "horizon.multiplayer.peer_state_too_large",
-        crate::build_mismatch::KEY,
+        "horizon.multiplayer.build_mismatch",
     ];
     const RETRY: [&str; 6] = [
         "multiplayer.disconnect.server_shutdown",
