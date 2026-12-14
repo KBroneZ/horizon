@@ -104,9 +104,9 @@ impl Game<'_> {
         self.reset_book_view();
         const KEY: &str = "disconnect.packetError";
         let reason = Text::translate(KEY, &[]);
-        let retry = self.reconnect_after(&reason.plain(), Some(KEY), false);
+        let plan = self.last_server.ended(&reason.plain(), Some(KEY), false);
         self.leave_server(Some(reason))?;
-        self.offer_reconnect(retry);
+        horizon_client::last_server::offer(self.title.as_mut(), plan);
         Ok(())
     }
     pub(super) fn poll_remote_events(&mut self) -> Result<()> {

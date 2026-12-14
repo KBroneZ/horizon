@@ -16,6 +16,7 @@ impl Game<'_> {
                 None,
                 retry.lan,
                 self.last_server.realm,
+                None,
             )?;
         }
         Ok(())

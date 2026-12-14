@@ -981,7 +981,7 @@ impl Game<'_> {
             return Ok(());
         }
         // `getCurrentServer().isRealm()`: the connection came from Realms.
-        let realm = !single_player && self.realm_session;
+        let realm = !single_player && self.last_server.realm;
         title.mode = match reason {
             // `ClientCommonPacketListenerImpl.createDisconnectScreen`.
             Some(reason) => horizon_client::title::Mode::Multiplayer(
