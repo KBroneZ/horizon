@@ -217,9 +217,6 @@ impl<'a> Split<'a> {
     /// Player `i`'s turn (0 = P1): the game swaps itself in (`Game::run_turn`).
     fn turn(&mut self, i: usize) {
         if i == self.turn {
-            if let Some(game) = self.game(i) {
-                game.set_turn_gui_scale();
-            }
             return;
         }
         if let Some(game) = self.game_mut(self.turn) {
