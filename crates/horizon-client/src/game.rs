@@ -212,6 +212,7 @@ enum Screen {
     Playing,
     GameModeSwitcher,
     /// Horizon's emote wheel (`game/cosmetics/emote_wheel.rs`): over the world, not pausing.
+    EmoteWheel,
     Paused,
     Options,
     Chat,
