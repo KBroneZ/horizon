@@ -81,6 +81,14 @@ pub trait MenusBackend {
     /// Container id (0 for the player's inventory menu).
     #[access(WorldOnly)]
     fn menu_container_id(&self, menu: MenuRef) -> Option<i32>;
+    /// Side: both.
+    /// Synchronized state id (`AbstractContainerMenu.getStateId`): on a client, the state of
+    /// the last `ContainerSetContent` or `ContainerSetSlot` the server sent for this menu's
+    /// window (a sync for the inventory menu while another menu is open does not change the
+    /// open menu's value); on a server, the open menu's counter or the inventory menu's for
+    /// window 0. None for a stale, foreign or closed menu handle.
+    #[access(WorldOnly)]
+    fn menu_state_id(&self, menu: MenuRef) -> Option<i32>;
     /// Side: server.
     /// Registry menu type; the inventory menu has no MenuType in vanilla.
     /// The outer None means an unavailable menu.
@@ -207,6 +215,17 @@ pub trait MenusClientBackendMut {
     /// opened. True means sent, not that the menu took it.
     #[access(WorldOnly)]
     fn menu_click_button(&mut self, menu: MenuRef, button: i32) -> bool;
+    /// Side: client.
+    /// Discard the carried (cursor) stack of the local player's open creative
+    /// inventory screen, as clicking its destroy slot does
+    /// (`CreativeModeInventoryScreen.slotClicked`): clears the locally owned
+    /// carried stack and resets drag/click state without telling the server.
+    /// Returns `Some(true)` when a non-empty carried stack was destroyed,
+    /// `Some(false)` when the creative cursor was already empty, and `None`
+    /// for stale, non-client, or non-creative menus (including server-owned
+    /// cursors on survival inventory and container menus).
+    #[access(WorldOnly)]
+    fn menu_destroy_carried(&mut self, menu: MenuRef) -> Option<bool>;
 }
 /// The handles' server writes of the `menus` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait

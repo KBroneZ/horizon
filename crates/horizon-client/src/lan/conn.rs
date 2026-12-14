@@ -1519,6 +1519,11 @@ fn refuse_cookie_in_configuration(
 /// ServerLoginPacketListenerImpl.onDisconnect, once the server thread sees
 /// the connection closed: by a refusal, or by the client ("Disconnected").
 fn lost(shared: &Shared, user: &str, text: &str) {
+    // Some of `text` comes from the client (its mod list): one log line, whatever it holds.
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     if let Some(log) = &shared.config.log {
         (log.write)(
             "Server thread",
@@ -5625,7 +5630,7 @@ mod tests {
         let tap = Arc::new(Tap::default());
         let seat = service.front().seat(1, tap.clone());
         // A level with no far terrain, so that a request is refused on the spot.
-        seat.settle([0.0; 3], "minecraft:overworld", None);
+        seat.settle([0.0; 3], "minecraft:overworld", None, None);
         let mut c = PlayConn {
             payload_sender: PlayerSender::disabled(),
             payload_transport: Transport::empty(),

@@ -30,6 +30,7 @@ mod check;
 mod internals;
 mod jar;
 mod layouts;
+mod recipe_compat;
 mod registry;
 mod sdk_cmds;
 mod sdk_fetch;
@@ -624,12 +625,39 @@ fn build_in(root: &Path) -> Result<PathBuf, String> {
 
 fn pack_into(root: &Path, dir: &Path, uses: Option<&[u8]>) -> Result<PathBuf, String> {
     let package = Package::read(root)?;
+    let path = dir.join(format!("{}.hmod", package.manifest.id));
+    // Remove any earlier package before checking/packing so a failed build does not leave a stale
+    // `.hmod` behind.
+    if let Err(e) = std::fs::remove_file(&path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!("{}: {e}", path.display()));
+    }
+    let content = Content::read(root, &package.manifest)?;
+    let report = horizon_mod_package::content::references::check(&content, &package.manifest)?;
+    let warnings = report.format_warnings();
+    if !warnings.is_empty() {
+        eprintln!("{warnings}");
+    }
+    if report.has_errors() {
+        return Err(report.format_errors());
+    }
     if package.manifest.native.is_some() || package.manifest.wasm.is_some() {
         layouts::build(root)?;
     }
-    let bytes = Package::pack_directory_with(root, uses)?;
+    let mut files = package.directory_files(root)?;
+    recipe_compat::normalize_legacy_ingredients(&mut files)?;
+    if let Some(uses) = uses {
+        files.insert(mod_surface::uses::USES_FILE.to_owned(), uses.to_vec());
+    }
+    let manifest = String::from_utf8(files.remove(MANIFEST).expect("selected manifest"))
+        .map_err(|e| e.to_string())?;
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let bytes = Package::write_files(&manifest, &files)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.hmod", package.manifest.id));
     // Write then rename, so a running game never reads half a file.
     let partial = path.with_extension("hmod.partial");
     std::fs::write(&partial, bytes).map_err(|e| e.to_string())?;
@@ -792,6 +820,10 @@ mod tests {
         ];
         new(&new_args).unwrap();
         assert!(!path.join("Cargo.toml").exists());
+        let recipe_path = "data/gems/recipe/legacy.json";
+        std::fs::create_dir_all(path.join("data/gems/recipe")).unwrap();
+        let source = br#"{"type":"minecraft:crafting_shapeless","ingredients":[{"item":"minecraft:stone"}],"result":{"id":"minecraft:stick"}}"#;
+        std::fs::write(path.join(recipe_path), source).unwrap();
         let hmod = build_in(&path).unwrap();
         assert_eq!(hmod, path.join("target/horizon-mod/gems.hmod"));
         let package = Package::read(&hmod).unwrap();
@@ -801,7 +833,12 @@ mod tests {
                 .files
                 .contains(&"data/gems/horizon/block/glowing_amethyst.json".into())
         );
-        assert_eq!(content.files.len(), 8, "{:?}", content.files);
+        assert!(content.files.contains(&recipe_path.into()));
+        assert_eq!(content.files.len(), 9, "{:?}", content.files);
+        let packed = Package::entry(&hmod, recipe_path, 4096).unwrap().unwrap();
+        let packed: serde_json::Value = serde_json::from_slice(&packed).unwrap();
+        assert_eq!(packed["ingredients"][0], "minecraft:stone");
+        assert_eq!(std::fs::read(path.join(recipe_path)).unwrap(), source);
         let report = check::check(&hmod, check::kind_of(&hmod).unwrap(), None, None).unwrap();
         assert!(
             report.text().contains("no code: content only"),
@@ -1180,6 +1217,32 @@ mod tests {
         // The SDK the editor reads is never part of the mod or its repository.
         let ignored = std::fs::read_to_string(path.join(".gitignore")).unwrap();
         assert!(ignored.lines().any(|line| line == "/.horizon"), "{ignored}");
+    }
+
+    #[test]
+    fn failed_build_removes_stale_package_and_reports_broken_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glowing-blocks");
+        new(&[path.display().to_string()]).unwrap();
+        let hmod = build_in(&path).unwrap();
+        assert!(hmod.is_file());
+
+        // Break the model's texture reference and rebuild: build must fail and delete the old hmod.
+        std::fs::write(
+            path.join("assets/glowing_blocks/models/block/glowing_amethyst.json"),
+            r#"{"parent":"minecraft:block/cube_all","textures":{"all":"glowing_blocks:block/missing"}}"#,
+        )
+        .unwrap();
+        let err = build_in(&path).unwrap_err();
+        assert!(
+            err.contains("assets/glowing_blocks/textures/block/missing.png"),
+            "{err}"
+        );
+        assert!(
+            !hmod.exists(),
+            "failed build should remove stale {}",
+            hmod.display()
+        );
     }
 }
 
