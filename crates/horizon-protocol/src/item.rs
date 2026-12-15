@@ -6,7 +6,7 @@ use crate::{
     adapter::ids,
     buf::{Codec, Reader, Writer, pack_block_pos, unpack_block_pos},
 };
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 use std::sync::Arc;
 
 #[doc(hidden)]
@@ -56,77 +56,20 @@ impl Drop for Nested {
     }
 }
 
-/// minecraft:data_component_type registry ids (26.3).
-pub mod component {
-    pub const CUSTOM_DATA: i32 = 0;
-    pub const MAX_STACK_SIZE: i32 = 1;
-    pub const MAX_DAMAGE: i32 = 2;
-    pub const DAMAGE: i32 = 3;
-    pub const UNBREAKABLE: i32 = 4;
-    pub const CUSTOM_NAME: i32 = 6;
-    pub const ITEM_NAME: i32 = 9;
-    pub const ITEM_MODEL: i32 = 10;
-    pub const LORE: i32 = 11;
-    pub const RARITY: i32 = 12;
-    pub const ENCHANTMENTS: i32 = 13;
-    /// `AdventureModePredicate`: the blocks an adventure player may place on.
-    pub const CAN_PLACE_ON: i32 = 14;
-    /// `AdventureModePredicate`: the blocks an adventure player may break.
-    pub const CAN_BREAK: i32 = 15;
-    /// `ItemAttributeModifiers`: a list of entries, each with a display from 1.21.6 on.
-    pub const ATTRIBUTE_MODIFIERS: i32 = 16;
-    pub const CUSTOM_MODEL_DATA: i32 = 17;
-    pub const TOOLTIP_DISPLAY: i32 = 18;
-    pub const REPAIR_COST: i32 = 19;
-    pub const CREATIVE_SLOT_LOCK: i32 = 20;
-    pub const ENCHANTMENT_GLINT_OVERRIDE: i32 = 21;
-    /// `Consumable.STREAM_CODEC`: consumeSeconds first.
-    pub const CONSUMABLE: i32 = 24;
-    /// `AttackRange`: six floats, in the record's field order.
-    pub const ATTACK_RANGE: i32 = 30;
-    pub const EQUIPPABLE: i32 = 32;
-    pub const GLIDER: i32 = 34;
-    /// `DeathProtection`: the `death_effects` a stack runs when it saves its holder.
-    pub const DEATH_PROTECTION: i32 = 36;
-    pub const BLOCKS_ATTACKS: i32 = 37;
-    pub const STORED_ENCHANTMENTS: i32 = 45;
-    pub const PROFILE: i32 = 72;
-    pub const BANNER_PATTERNS: i32 = 74;
-    pub const BASE_COLOR: i32 = 75;
-    pub const DYED_COLOR: i32 = 47;
-    pub const MAP_ID: i32 = 48;
-    pub const MAP_POST_PROCESSING: i32 = 50;
-    pub const CHARGED_PROJECTILES: i32 = 51;
-    pub const BUNDLE_CONTENTS: i32 = 52;
-    pub const POTION_CONTENTS: i32 = 53;
-    pub const SUSPICIOUS_STEW_EFFECTS: i32 = 55;
-    pub const WRITABLE_BOOK_CONTENT: i32 = 56;
-    pub const WRITTEN_BOOK_CONTENT: i32 = 57;
-    pub const TRIM: i32 = 58;
-    pub const INSTRUMENT: i32 = 63;
-    pub const PROVIDES_TRIM_MATERIAL: i32 = 64;
-    pub const PROVIDES_BANNER_PATTERNS: i32 = 67;
-    pub const DAMAGE_TYPE: i32 = 8;
-    pub const CHICKEN_VARIANT: i32 = 104;
-    pub const ZOMBIE_NAUTILUS_VARIANT: i32 = 106;
-    pub const LODESTONE_TRACKER: i32 = 69;
-    pub const FIREWORK_EXPLOSION: i32 = 70;
-    pub const FIREWORKS: i32 = 71;
-    pub const BLOCK_ENTITY_DATA: i32 = 62;
-    pub const OMINOUS_BOTTLE_AMPLIFIER: i32 = 65;
-    pub const USE_REMAINDER: i32 = 25;
-    pub const POT_DECORATIONS: i32 = 76;
-    pub const JUKEBOX_PLAYABLE: i32 = 66;
-    pub const DAMAGE_RESISTANT: i32 = 27;
-    /// `Tool`: rules, default mining speed, wear per block, creative breaking.
-    pub const TOOL: i32 = 28;
-    pub const CONTAINER: i32 = 77;
-    pub const SULFUR_CUBE_CONTENT: i32 = 80;
-    pub const PAINTING_VARIANT: i32 = 109;
-    /// `SignText.STREAM_CODEC`: a sign item's text, front and back.
-    pub const SIGN_TEXT_FRONT: i32 = 118;
-    pub const SIGN_TEXT_BACK: i32 = 119;
-}
+/// `minecraft:data_component_type` registry ids (26.3), generated from the pinned registry
+/// report by `tools/generate_registry_id_adapter.py --pinned-constants` (see
+/// `adapter::pinned_ids::data_component_type`); `NAMES` indexes each type's identifier by id.
+pub use crate::adapter::pinned_ids::data_component_type as component;
+
+/// `EquipmentSlotGroup`'s serialized names by network id (`EquipmentSlotGroup.BY_ID`): the slot
+/// group an [`component::ATTRIBUTE_MODIFIERS`] entry applies in.
+pub const EQUIPMENT_SLOT_GROUPS: [&str; 11] = [
+    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
+    "saddle",
+];
+/// `AttributeModifier.Operation`'s serialized names by network id (`Operation.BY_ID`).
+pub const ATTRIBUTE_OPERATIONS: [&str; 3] =
+    ["add_value", "add_multiplied_base", "add_multiplied_total"];
 
 /// A written book's content (`WrittenBookContent.STREAM_CODEC`). The raw title
 /// and pages are what a book shows; the filtered variants (`Filterable.filtered`,
@@ -239,10 +182,7 @@ pub struct FireworkExplosion {
 }
 impl FireworkExplosion {
     fn read(r: &mut Reader) -> Result<Self> {
-        let ints = |r: &mut Reader| -> Result<Vec<i32>> {
-            let n = r.count(1024)?;
-            (0..n).map(|_| r.i32()).collect()
-        };
+        let ints = |r: &mut Reader| -> Result<Vec<i32>> { r.collect(1024, Reader::i32) };
         Ok(Self {
             shape: r.varint()?,
             colors: ints(r)?,
@@ -260,6 +200,25 @@ impl FireworkExplosion {
         w.bool(self.trail);
         w.bool(self.twinkle);
     }
+}
+
+/// `n` elements read one at a time, reserving only a capped capacity up
+/// front (see [`Reader::initial_capacity`]): a truncated packet claiming
+/// many elements is refused as soon as its bytes run out, without first
+/// allocating for all of them. A free function, not inline loops in
+/// [`Component::read`], so the reading loop stays out of that recursive
+/// function's debug frame (the nested-bundle stack tests measure it).
+fn counted<T>(
+    r: &mut Reader,
+    n: usize,
+    mut read: impl FnMut(&mut Reader) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut out = r.vec_for(n)?;
+    for _ in 0..n {
+        Reader::grow_charged(&mut out, n);
+        out.push(read(r)?);
+    }
+    Ok(out)
 }
 
 /// `Filterable.streamCodec`: the raw value, then an optional filtered one.
@@ -338,6 +297,9 @@ impl Component {
         if let Some(bytes) = v1_21_5::read(kind, r)? {
             return Ok(Self::Raw(bytes));
         }
+        if let Some(bytes) = v1_21_4::block_components_up(kind, r)? {
+            return Ok(Self::Raw(bytes));
+        }
         use component::*;
         Ok(match kind {
             MAX_STACK_SIZE
@@ -349,10 +311,7 @@ impl Component {
             | MAP_POST_PROCESSING
             | OMINOUS_BOTTLE_AMPLIFIER => Self::Int(r.varint()?),
             WRITABLE_BOOK_CONTENT => {
-                let n = r.count(100)?;
-                let mut pages = (0..n)
-                    .map(|_| filterable(r, |r| r.string(1024)))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut pages = r.collect(100, |r| filterable(r, |r| r.string(1024)))?;
                 let (pages, filtered) = filtered_variants(&mut pages);
                 Self::WritableBook { pages, filtered }
             }
@@ -361,9 +320,7 @@ impl Component {
                 let author = r.string(32767)?;
                 let generation = r.varint()?;
                 let n = r.count(r.remaining())?;
-                let mut pages = (0..n)
-                    .map(|_| filterable(r, |r| r.nbt()))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut pages = counted(r, n, |r| filterable(r, |r| r.nbt()))?;
                 let (pages, pages_filtered) = filtered_variants(&mut pages);
                 Self::WrittenBook(WrittenBook {
                     title,
@@ -375,37 +332,30 @@ impl Component {
                     resolved: r.bool()?,
                 })
             }
-            CHARGED_PROJECTILES | BUNDLE_CONTENTS => {
-                let n = r.count(1024)?;
-                Self::Stacks((0..n).map(|_| Template::read(r)).collect::<Result<_>>()?)
-            }
+            CHARGED_PROJECTILES | BUNDLE_CONTENTS => Self::Stacks(r.collect(1024, Template::read)?),
             DYED_COLOR => Self::Int(r.i32()?),
             UNBREAKABLE | CREATIVE_SLOT_LOCK => Self::Unit,
             ENCHANTMENT_GLINT_OVERRIDE => Self::Bool(r.bool()?),
             CUSTOM_NAME | ITEM_NAME => Self::Text(r.nbt()?),
             CUSTOM_DATA => Self::Nbt(r.nbt()?),
-            ITEM_MODEL => Self::Ident(r.string(32767)?),
-            LORE => {
-                let n = r.count(256)?;
-                Self::Lore((0..n).map(|_| r.nbt()).collect::<Result<_>>()?)
-            }
+            // `item_model` and `tooltip_style` (which names the style's
+            // `tooltip/<path>_background` and `_frame` sprites): an `Identifier`.
+            // One arm: each arm adds to this recursive function's debug frame.
+            ITEM_MODEL | TOOLTIP_STYLE => Self::Ident(r.string(32767)?),
+            LORE => Self::Lore(r.collect(256, Reader::nbt)?),
             // SuspiciousStewEffects.Entry.STREAM_CODEC: MobEffect.STREAM_CODEC
             // (the registry id), then the duration, both varints.
             SUSPICIOUS_STEW_EFFECTS => {
                 let n = r.count(r.remaining())?;
-                Self::StewEffects(
-                    (0..n)
-                        .map(|_| Ok((r.varint()?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
+                Self::StewEffects(counted(r, n, |r| Ok((r.varint()?, r.varint()?)))?)
             }
+            // An older client's enchantments in its own numbering are read as the pinned ones (ids::synced_up).
             ENCHANTMENTS | STORED_ENCHANTMENTS => {
                 let n = r.count(r.remaining())?;
-                Self::Enchantments(
-                    (0..n)
-                        .map(|_| Ok((r.varint()?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
+                Self::Enchantments(counted(r, n, |r| {
+                    let e = ids::synced_up("minecraft:enchantment", r.varint()?);
+                    Ok((e, r.varint()?))
+                })?)
             }
             POTION_CONTENTS => {
                 let potion = if r.bool()? { Some(r.varint()?) } else { None };
@@ -433,7 +383,7 @@ impl Component {
             PROFILE => {
                 fn properties(r: &mut Reader) -> Result<Vec<(String, String, Option<String>)>> {
                     let n = r.count(1024)?;
-                    let mut out = Vec::with_capacity(n);
+                    let mut out = r.vec_for(n)?;
                     for _ in 0..n {
                         let name = r.string(32767)?;
                         let value = r.string(32767)?;
@@ -442,6 +392,7 @@ impl Component {
                         } else {
                             None
                         };
+                        Reader::grow_charged(&mut out, n);
                         out.push((name, value, signature));
                     }
                     Ok(out)
@@ -476,13 +427,13 @@ impl Component {
                     });
                 }
                 let n = r.count(r.remaining())?;
-                let floats = (0..n).map(|_| r.f32()).collect::<Result<_>>()?;
+                let floats = counted(r, n, |r| r.f32())?;
                 let n = r.count(r.remaining())?;
-                let flags = (0..n).map(|_| r.bool()).collect::<Result<_>>()?;
+                let flags = counted(r, n, |r| r.bool())?;
                 let n = r.count(r.remaining())?;
-                let strings = (0..n).map(|_| r.string(32767)).collect::<Result<_>>()?;
+                let strings = counted(r, n, |r| r.string(32767))?;
                 let n = r.count(r.remaining())?;
-                let colors = (0..n).map(|_| r.i32()).collect::<Result<_>>()?;
+                let colors = counted(r, n, |r| r.i32())?;
                 Self::CustomModelData {
                     floats,
                     flags,
@@ -493,11 +444,12 @@ impl Component {
             TOOLTIP_DISPLAY => {
                 let hide = r.bool()?;
                 let n = r.count(r.remaining())?;
-                let mut hidden = Vec::with_capacity(n.min(64));
+                let mut hidden = r.vec_for(n)?;
                 for _ in 0..n {
                     let raw = r.varint()?;
                     // An older server's numbering, and components the pinned version lacks hide nothing.
                     if ids::dropped_component(raw).is_none() {
+                        Reader::grow_charged(&mut hidden, n);
                         hidden.push(ids::component(raw));
                     }
                 }
@@ -505,12 +457,9 @@ impl Component {
             }
             FIREWORKS => {
                 let flight = r.varint()?;
-                let n = r.count(256)?;
                 Self::Fireworks {
                     flight,
-                    explosions: (0..n)
-                        .map(|_| FireworkExplosion::read(r))
-                        .collect::<Result<_>>()?,
+                    explosions: r.collect(256, FireworkExplosion::read)?,
                 }
             }
             FIREWORK_EXPLOSION => Self::FireworkExplosion(FireworkExplosion::read(r)?),
@@ -529,9 +478,10 @@ impl Component {
                 let material = TrimHolder::read(r, TrimMaterial::read)?;
                 let pattern = TrimHolder::read(r, TrimPattern::read)?;
                 match (material, pattern) {
-                    (TrimHolder::Id(material), TrimHolder::Id(pattern)) => {
-                        Self::Trim { material, pattern }
-                    }
+                    (TrimHolder::Id(material), TrimHolder::Id(pattern)) => Self::Trim {
+                        material: ids::synced_up("minecraft:trim_material", material),
+                        pattern: ids::synced_up("minecraft:trim_pattern", pattern),
+                    },
                     (material, pattern) => Self::TrimDirect { material, pattern },
                 }
             }
@@ -543,7 +493,9 @@ impl Component {
                 let bytes = r.since(start);
                 let mut ids = Reader::new(bytes);
                 match ids.varint() {
-                    Ok(id @ 1..) if ids.remaining() == 0 => Self::Instrument(id - 1),
+                    Ok(id @ 1..) if ids.remaining() == 0 => {
+                        Self::Instrument(ids::synced_up("minecraft:instrument", id - 1))
+                    }
                     _ => Self::Raw(bytes.to_vec()),
                 }
             }
@@ -555,7 +507,9 @@ impl Component {
                 let bytes = r.since(start);
                 let mut ids = Reader::new(bytes);
                 match ids.varint() {
-                    Ok(id @ 1..) if ids.remaining() == 0 => Self::PaintingVariant(id - 1),
+                    Ok(id @ 1..) if ids.remaining() == 0 => {
+                        Self::PaintingVariant(ids::synced_up("minecraft:painting_variant", id - 1))
+                    }
                     _ => Self::Raw(bytes.to_vec()),
                 }
             }
@@ -567,9 +521,9 @@ impl Component {
                 let start = r.position();
                 skip::component(BANNER_PATTERNS, r)?;
                 let bytes = r.since(start);
-                match Self::banner_layers(bytes) {
-                    Some(layers) => Self::BannerPatterns(layers),
-                    None => Self::Raw(bytes.to_vec()),
+                match r.within_slice(bytes, |r| Ok(Self::banner_layers(r))) {
+                    Ok(Some(layers)) => Self::BannerPatterns(layers),
+                    _ => Self::Raw(bytes.to_vec()),
                 }
             }
             other if custom::contains(other) => Self::Nbt(r.nbt()?),
@@ -581,18 +535,22 @@ impl Component {
         })
     }
     /// The layers of encoded `BannerPatternLayers` whose patterns are all
-    /// registry references (`None` when one is direct).
-    fn banner_layers(bytes: &[u8]) -> Option<Vec<(i32, i32)>> {
-        let mut r = Reader::new(bytes);
+    /// registry references (`None` when one is direct), read from the packet's
+    /// own reader (`within_slice`) so their storage charges its budget.
+    fn banner_layers(r: &mut Reader) -> Option<Vec<(i32, i32)>> {
         let n = r.count(r.remaining() / 2).ok()?;
-        let mut layers = Vec::with_capacity(n);
+        let mut layers = r.vec_for(n).ok()?;
         for _ in 0..n {
             let pattern = r.varint().ok()?;
             let color = r.varint().ok()?;
             if pattern < 1 {
                 return None;
             }
-            layers.push((pattern - 1, color));
+            Reader::grow_charged(&mut layers, n);
+            layers.push((
+                ids::synced_up("minecraft:banner_pattern", pattern - 1),
+                color,
+            ));
         }
         (r.remaining() == 0).then_some(layers)
     }
@@ -605,26 +563,46 @@ impl Component {
                     write_legacy_container(bytes).ok()
                 } else {
                     v1_21_5::write(kind, bytes)
-                };
+                }
+                .or_else(|| v1_21_4::block_components_down(kind, bytes));
                 w.bytes(legacy.as_deref().unwrap_or(bytes));
             }
-            Self::BannerPatterns(layers) => {
+            // Nothing renumbered (a 26.3 client): written as they are, as the enchantments below.
+            Self::BannerPatterns(layers) if !ids::synced_set() => {
                 w.varint(layers.len() as i32);
                 for (pattern, color) in layers {
                     w.varint(pattern + 1);
                     w.varint(*color);
                 }
             }
+            Self::BannerPatterns(layers) => {
+                // A pattern an older client lacks is left out (ids::synced_down).
+                let layers: Vec<(i32, i32)> = layers
+                    .iter()
+                    .filter_map(|(p, c)| {
+                        ids::synced_down("minecraft:banner_pattern", *p).map(|p| (p, *c))
+                    })
+                    .collect();
+                w.varint(layers.len() as i32);
+                for (pattern, color) in layers {
+                    w.varint(pattern + 1);
+                    w.varint(color);
+                }
+            }
             Self::Trim { material, pattern } => {
-                w.varint(material + 1);
-                w.varint(pattern + 1);
+                w.varint(ids::synced_down_or_first("minecraft:trim_material", *material) + 1);
+                w.varint(ids::synced_down_or_first("minecraft:trim_pattern", *pattern) + 1);
             }
             Self::TrimDirect { material, pattern } => {
                 material.write(w, TrimMaterial::write);
                 pattern.write(w, TrimPattern::write);
             }
-            Self::Instrument(id) => w.varint(id + 1),
-            Self::PaintingVariant(id) => w.varint(id + 1),
+            Self::Instrument(id) => {
+                w.varint(ids::synced_down_or_first("minecraft:instrument", *id) + 1)
+            }
+            Self::PaintingVariant(id) => {
+                w.varint(ids::synced_down_or_first("minecraft:painting_variant", *id) + 1)
+            }
             Self::Int(v) if kind == component::DYED_COLOR => w.i32(*v),
             Self::Int(v) => w.varint(*v),
             Self::Unit => {}
@@ -634,6 +612,26 @@ impl Component {
             Self::Lore(lines) => {
                 w.varint(lines.len() as i32);
                 lines.iter().for_each(|l| w.nbt(l));
+            }
+            Self::Enchantments(list)
+                if ids::synced_set()
+                    && matches!(
+                        kind,
+                        component::ENCHANTMENTS | component::STORED_ENCHANTMENTS
+                    ) =>
+            {
+                // An enchantment an older client lacks is left out (ids::synced_down).
+                let list: Vec<(i32, i32)> = list
+                    .iter()
+                    .filter_map(|(e, l)| {
+                        ids::synced_down("minecraft:enchantment", *e).map(|e| (e, *l))
+                    })
+                    .collect();
+                w.varint(list.len() as i32);
+                for (e, level) in list {
+                    w.varint(e);
+                    w.varint(level);
+                }
             }
             Self::Enchantments(list) | Self::StewEffects(list) => {
                 w.varint(list.len() as i32);
@@ -723,8 +721,9 @@ impl Component {
                 kept().for_each(|h| w.varint(h));
             }
             Self::Stacks(stacks) => {
-                w.varint(stacks.len() as i32);
-                stacks.iter().for_each(|s| Template::write(s, w));
+                let sent: Vec<_> = stacks.iter().filter(|s| sendable_template(s)).collect();
+                w.varint(sent.len() as i32);
+                sent.into_iter().for_each(|s| Template::write(s, w));
             }
             Self::Fireworks { flight, explosions } => {
                 w.varint(*flight);
@@ -785,7 +784,7 @@ fn read_optional_profile(r: &mut Reader) -> Result<Profile> {
     let name = if r.bool()? { Some(r.string(16)?) } else { None };
     let id = if r.bool()? { Some(r.uuid()?) } else { None };
     let n = r.count(16)?;
-    let mut properties = Vec::with_capacity(n);
+    let mut properties = r.vec_for(n)?;
     for _ in 0..n {
         let name = r.string(64)?;
         let value = r.string(32767)?;
@@ -794,6 +793,7 @@ fn read_optional_profile(r: &mut Reader) -> Result<Profile> {
         } else {
             None
         };
+        Reader::grow_charged(&mut properties, n);
         properties.push((name, value, signature));
     }
     Ok(Profile {
@@ -884,10 +884,11 @@ impl WirePatch {
 /// The `negative` removed component types of a patch: an older server's component the pinned version
 /// lacks ([`ids::dropped_component`]) is left out.
 fn read_removed(r: &mut Reader, negative: usize) -> Result<Vec<i32>> {
-    let mut removed = Vec::with_capacity(negative.min(64));
+    let mut removed = r.vec_for(negative)?;
     for _ in 0..negative {
         let raw = r.varint()?;
         if ids::dropped_component(raw).is_none() {
+            Reader::grow_charged(&mut removed, negative);
             removed.push(ids::component(raw));
         }
     }
@@ -897,7 +898,7 @@ fn read_removed(r: &mut Reader, negative: usize) -> Result<Vec<i32>> {
 /// An added component `raw` (the sender's id) and its value from `r`: its pinned id, the value, and the
 /// value's bytes in the pinned layout. An older server's component the pinned version lacks is read past
 /// (`None`), and one whose layout changed since that server's version is read in its layout.
-fn read_added<'a>(
+pub(crate) fn read_added<'a>(
     raw: i32,
     r: &mut Reader<'a>,
 ) -> Result<Option<(i32, Component, std::borrow::Cow<'a, [u8]>)>> {
@@ -968,6 +969,18 @@ fn older_layout(kind: i32, r: &mut Reader) -> Result<Older> {
             w.varint(0);
             w.string(&tag);
             Older::Rewritten(w.data)
+        }
+        // Repairable: a HolderSet<Item> kept as its bytes and sent on as
+        // they are, so its items take their pinned ids here.
+        REPAIRABLE if ids::reading_older() => {
+            Older::Rewritten(v1_21_5::renumber_item_holder_set(r)?)
+        }
+        // BlocksAttacks.bypassedBy: a bare tag, not the pinned HolderSet (1.21.5 to 1.21.11). The whole
+        // component is read in that layout and written again in the pinned one.
+        BLOCKS_ATTACKS if quirks.blocks_attacks_bypass_is_tag => {
+            let start = r.position();
+            skip::blocks_attacks_tag(r)?;
+            Older::Rewritten(skip::blocks_attacks_bypass(r.since(start), true)?)
         }
         // ByteBufCodecs.registry(ITEM).apply(list(4)): back, left, right and front, a brick for none;
         // the pinned layout has four optional stack templates of one item and no components. The value
@@ -1059,11 +1072,12 @@ impl WirePatch {
         let mut r = Reader::new(patch);
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;
-        let mut added = Vec::with_capacity(positive.min(64));
+        let mut added = r.vec_for(positive)?;
         for _ in 0..positive {
             let raw = r.varint()?;
             let len = r.count(r.remaining())?;
-            if let Some((kind, component, _)) = read_added(raw, &mut Reader::new(r.bytes(len)?))? {
+            if let Some((kind, component, _)) = r.within(len, |r| read_added(raw, r))? {
+                Reader::grow_charged(&mut added, positive);
                 added.push((kind, component));
             }
         }
@@ -1145,7 +1159,14 @@ fn write_slot(v: Option<&Stack>, w: &mut Writer) {
 /// items (a pot's sides, a container's slots, a use remainder) are read again and written with that
 /// version's item ids, and a pot's sides as 26.2's item ids when it reads them so
 /// ([`ids::Quirks::pot_decorations_are_items`]). Written as they are when nothing is renumbered.
-fn write_value(kind: i32, c: &Component, w: &mut Writer) {
+/// Whether a client through 1.21.4 reads a show-in-tooltip Boolean after this component's value (a stack writes it
+/// itself). A trade cost's components are written bare, so they add it (true: shown) themselves.
+pub(crate) fn has_tooltip_flag(kind: i32) -> bool {
+    matches!(ids::active(), Some((ids, ids::Way::Down)) if ids.quirks.components_before_1_21_5)
+        && v1_21_4::TOOLTIP_FLAGS.contains(&kind)
+}
+
+pub(crate) fn write_value(kind: i32, c: &Component, w: &mut Writer) {
     use component::*;
     let quirks = ids::quirks_written();
     let renumbered = matches!(ids::active(), Some((_, ids::Way::Down)));
@@ -1155,6 +1176,29 @@ fn write_value(kind: i32, c: &Component, w: &mut Writer) {
         CONTAINER => !quirks.stacks_in_components,
         _ => false,
     };
+    // These are EitherHolders until 26.1 (the codecs go through EitherHolder.streamCodec in the 1.21.4, 1.21.5,
+    // 1.21.8, 1.21.10 and 1.21.11 client jars): a flag set for the holder, which is what the pinned value is.
+    // An instrument is a plain holder until 1.21.4 (its InstrumentComponent wrapper is 1.21.5's).
+    let either = match kind {
+        JUKEBOX_PLAYABLE
+        | PROVIDES_TRIM_MATERIAL
+        | DAMAGE_TYPE
+        | CHICKEN_VARIANT
+        | ZOMBIE_NAUTILUS_VARIANT => true,
+        INSTRUMENT => !quirks.components_before_1_21_5,
+        _ => false,
+    };
+    if renumbered && either && quirks.either_holders_and_tag_resistance {
+        w.bool(true);
+    }
+    // Before 1.21.2 a potion has no custom name, which the generic writer below adds (see v1_21_1::write_potion).
+    if kind == POTION_CONTENTS && v1_21_1::writing() {
+        let mut potion = Writer::new();
+        if v1_21_1::write_potion(c, &mut potion).is_ok() {
+            w.bytes(&potion.data);
+            return;
+        }
+    }
     if !renumbered || !held {
         return c.write(kind, w);
     }
@@ -1212,9 +1256,16 @@ fn value_down(kind: i32, quirks: ids::Quirks, pinned: &[u8]) -> Result<Vec<u8>> 
             w.varint(n as i32);
             for _ in 0..n {
                 let slot = r.bool()?;
-                w.bool(slot);
-                if slot {
-                    Template::write(&read_pinned(&mut r)?, &mut w);
+                let stack = if slot {
+                    Some(read_pinned(&mut r)?)
+                } else {
+                    None
+                };
+                // A stack the older side lacks leaves its slot empty.
+                let stack = stack.filter(sendable_template);
+                w.bool(stack.is_some());
+                if let Some(s) = &stack {
+                    Template::write(s, &mut w);
                 }
             }
         }
@@ -1264,26 +1315,29 @@ fn read_stack(r: &mut Reader, delimited: bool) -> Result<Option<Stack>> {
     let item = ids::item(r.varint()?);
     let positive = r.count(65536)?;
     let negative = r.count(65536)?;
-    let mut added = Vec::with_capacity(positive.min(64));
-    let mut values = Vec::with_capacity(positive.min(64));
+    let mut added = r.vec_for(positive)?;
+    let mut values = r.vec_for(positive)?;
     for _ in 0..positive {
         let raw = r.varint()?;
         let read = if delimited {
             let len = r.count(r.remaining())?;
-            let mut component_reader = Reader::new(r.bytes(len)?);
-            let read = read_added(raw, &mut component_reader)?;
-            if read
-                .as_ref()
-                .is_some_and(|(kind, ..)| custom::contains(*kind))
-                && component_reader.remaining() != 0
-            {
-                return Err(crate::Error::new("trailing custom component data"));
-            }
-            read
+            r.within(len, |component_reader| {
+                let read = read_added(raw, component_reader)?;
+                if read
+                    .as_ref()
+                    .is_some_and(|(kind, ..)| custom::contains(*kind))
+                    && component_reader.remaining() != 0
+                {
+                    return Err(crate::Error::new("trailing custom component data"));
+                }
+                Ok(read)
+            })?
         } else {
             read_added(raw, r)?
         };
         if let Some((kind, component, value)) = read {
+            Reader::grow_charged(&mut values, positive);
+            Reader::grow_charged(&mut added, positive);
             values.push(value);
             added.push((kind, component));
         }
@@ -1329,12 +1383,15 @@ impl Codec<Option<Stack>> for DelimitedSlot {
             v1_21_4::write_stack(v.as_ref(), w);
             return;
         }
-        let Some(s) = v else {
+        // What the other side lacks (-1) is left out, as `write_slot` does: an item as an empty slot,
+        // a component dropped from the patch.
+        let item = v.as_ref().map_or(-1, |s| ids::item(s.item));
+        let Some(s) = v.as_ref().filter(|_| item >= 0) else {
             w.varint(0);
             return;
         };
         w.varint(s.count);
-        w.varint(ids::item(s.item));
+        w.varint(item);
         // The patch as read holds the pinned version's component ids: written again from the values when
         // they are being renumbered.
         if let Some(patch) = &s.wire.0
@@ -1343,15 +1400,18 @@ impl Codec<Option<Stack>> for DelimitedSlot {
             w.bytes(patch);
             return;
         }
-        w.varint(s.added.len() as i32);
-        w.varint(s.removed.len() as i32);
-        for (kind, c) in &s.added {
+        let has = |kind: i32| ids::component(kind) >= 0;
+        let added: Vec<_> = s.added.iter().filter(|(k, _)| has(*k)).collect();
+        let removed: Vec<_> = s.removed.iter().filter(|k| has(**k)).collect();
+        w.varint(added.len() as i32);
+        w.varint(removed.len() as i32);
+        for (kind, c) in added {
             w.varint(ids::component(*kind));
             let mut value = Writer::new();
             write_value(*kind, c, &mut value);
             w.byte_array(&value.data);
         }
-        for kind in &s.removed {
+        for kind in removed {
             w.varint(ids::component(*kind));
         }
     }
@@ -1368,10 +1428,11 @@ impl Codec<Stack> for Template {
         let count = r.varint()?;
         let positive = r.count(65536)?;
         let negative = r.count(65536)?;
-        let mut added = Vec::with_capacity(positive.min(64));
+        let mut added = r.vec_for(positive)?;
         for _ in 0..positive {
             let raw = r.varint()?;
             if let Some((kind, component, _)) = read_added(raw, r)? {
+                Reader::grow_charged(&mut added, positive);
                 added.push((kind, component));
             }
         }
@@ -1392,6 +1453,16 @@ impl Codec<Stack> for Template {
         w.varint(ids::item(s.item));
         w.varint(s.count);
         write_patch(s, w);
+    }
+}
+
+/// Whether a template is written for the side it is written for: an item that side lacks has no empty
+/// form (a slot has one), so the list or slot holding it leaves the stack out. Where a count comes first
+/// (`write_slot`) the empty stack is written as before.
+fn sendable_template(s: &Stack) -> bool {
+    match ids::active() {
+        Some((old, ids::Way::Down)) => old.quirks.count_first_templates || ids::item(s.item) >= 0,
+        _ => true,
     }
 }
 
@@ -1417,14 +1488,17 @@ impl Codec<Option<Hashed>> for HashedSlot {
         if !r.bool()? {
             return Ok(None);
         }
-        let item = r.varint()?;
+        // An older client's own item and component ids, as every other stack reader maps them.
+        let item = ids::item(r.varint()?);
         let count = r.varint()?;
         let n = r.count(256)?;
         let added = (0..n)
-            .map(|_| Ok((r.varint()?, r.i32()?)))
+            .map(|_| Ok((ids::component(r.varint()?), r.i32()?)))
             .collect::<Result<_>>()?;
         let n = r.count(256)?;
-        let removed = (0..n).map(|_| r.varint()).collect::<Result<_>>()?;
+        let removed = (0..n)
+            .map(|_| r.varint().map(ids::component))
+            .collect::<Result<_>>()?;
         Ok(Some(Hashed {
             item,
             count,
@@ -1433,26 +1507,435 @@ impl Codec<Option<Hashed>> for HashedSlot {
         }))
     }
     fn write(v: &Option<Hashed>, w: &mut Writer) {
-        w.bool(v.is_some());
-        if let Some(h) = v {
-            w.varint(ids::item(h.item));
-            w.varint(h.count);
-            w.varint(h.added.len() as i32);
-            for (k, hash) in &h.added {
-                w.varint(ids::component(*k));
-                w.i32(*hash);
-            }
-            w.varint(h.removed.len() as i32);
-            for k in &h.removed {
-                w.varint(ids::component(*k));
-            }
+        // As in `DelimitedSlot::write`: an item the other side lacks as no stack, its components left out.
+        let item = v.as_ref().map_or(-1, |h| ids::item(h.item));
+        let Some(h) = v.as_ref().filter(|_| item >= 0) else {
+            w.bool(false);
+            return;
+        };
+        w.bool(true);
+        w.varint(item);
+        w.varint(h.count);
+        let added: Vec<(i32, i32)> = h
+            .added
+            .iter()
+            .map(|(k, hash)| (ids::component(*k), *hash))
+            .filter(|(k, _)| *k >= 0)
+            .collect();
+        w.varint(added.len() as i32);
+        for (k, hash) in added {
+            w.varint(k);
+            w.i32(hash);
+        }
+        let removed: Vec<i32> = h
+            .removed
+            .iter()
+            .map(|k| ids::component(*k))
+            .filter(|k| *k >= 0)
+            .collect();
+        w.varint(removed.len() as i32);
+        for k in removed {
+            w.varint(k);
         }
     }
 }
 
+// Generated retained-allocation traversals; regenerate with protocol-retained-gen.
+impl crate::retained::OwnedHeap for Nested {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for WrittenBook {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            title,
+            title_filtered,
+            author,
+            generation,
+            pages,
+            pages_filtered,
+            resolved,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(title))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(title_filtered))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(author))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(generation))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages_filtered))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(resolved))
+    }
+}
+impl crate::retained::OwnedHeap for Component {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Int(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Unit => 0usize,
+            Self::Bool(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Text(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Nbt(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Ident(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Lore(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Enchantments(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::AttackRange(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Potion {
+                potion,
+                color,
+                rest,
+            } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(potion))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(color))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(rest)),
+            Self::Profile(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::CustomModelData {
+                floats,
+                flags,
+                strings,
+                colors,
+            } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(floats))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(flags))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(strings))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(colors)),
+            Self::TooltipDisplay { hide, hidden } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(hide))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(hidden)),
+            Self::WritableBook { pages, filtered } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pages))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(filtered)),
+            Self::WrittenBook(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Stacks(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Fireworks { flight, explosions } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(flight))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(explosions)),
+            Self::FireworkExplosion(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::LodestoneTracker { target, tracked } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(target))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(tracked)),
+            Self::Trim { material, pattern } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(material))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pattern)),
+            Self::TrimDirect { material, pattern } => 0usize
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(material))
+                .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(pattern)),
+            Self::StewEffects(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Instrument(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::BannerPatterns(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::PaintingVariant(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Raw(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for FireworkExplosion {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            shape,
+            colors,
+            fade,
+            trail,
+            twinkle,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(shape))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(colors))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(fade))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(trail))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(twinkle))
+    }
+}
+impl crate::retained::OwnedHeap for Profile {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            name,
+            id,
+            properties,
+            skin,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(name))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(id))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(properties))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(skin))
+    }
+}
+impl crate::retained::OwnedHeap for SkinPatch {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            body,
+            cape,
+            elytra,
+            slim,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(body))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(cape))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(elytra))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(slim))
+    }
+}
+impl crate::retained::OwnedHeap for WirePatch {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self(field_0) = self;
+        0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+    }
+}
+impl crate::retained::OwnedHeap for Older {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Pinned => 0usize,
+            Self::Dropped => 0usize,
+            Self::Rewritten(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for Stack {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            item,
+            count,
+            added,
+            removed,
+            wire,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(item))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(removed))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(wire))
+    }
+}
+impl crate::retained::OwnedHeap for Slot {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for DelimitedSlot {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Template {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Hashed {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            item,
+            count,
+            added,
+            removed,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(item))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(count))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(removed))
+    }
+}
+impl crate::retained::OwnedHeap for HashedSlot {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+// End generated retained traversals.
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashed_stacks_go_to_an_older_side_and_back_in_its_ids() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let old = ServerVersion::V1_21_5.ids().unwrap();
+        // An item whose id moved since 1.21.5.
+        let moved = {
+            let _down = ids::renumbering(old, Way::Down);
+            (1..2000)
+                .find(|&id| ids::item(id) >= 0 && ids::item(id) != id)
+                .unwrap()
+        };
+        let hashed = Some(Hashed {
+            item: moved,
+            count: 3,
+            added: Vec::new(),
+            removed: Vec::new(),
+        });
+        let mut w = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            HashedSlot::write(&hashed, &mut w);
+        }
+        let _up = ids::renumbering(old, Way::Up);
+        assert_eq!(HashedSlot::read(&mut Reader::new(&w.data)).unwrap(), hashed);
+    }
+
+    #[test]
+    fn an_older_servers_repairable_items_take_pinned_ids_and_back() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_11.ids().unwrap();
+        // A HolderSet<Item> in 1.21.11 ids: emerald 899 (1013 pinned), stone 1.
+        let mut stored = Writer::new();
+        stored.varint(3);
+        stored.varint(899);
+        stored.varint(1);
+        let mut stack = Stack::new(1, 1);
+        stack
+            .added
+            .push((component::REPAIRABLE, Component::Raw(stored.data)));
+        let mut wire = Writer::new();
+        Template::write(&stack, &mut wire);
+        let pinned = {
+            let _up = ids::renumbering(old, Way::Up);
+            Template::read(&mut Reader::new(&wire.data)).unwrap()
+        };
+        let mut want = Writer::new();
+        want.varint(3);
+        want.varint(1013);
+        want.varint(1);
+        assert_eq!(
+            pinned.added,
+            vec![(component::REPAIRABLE, Component::Raw(want.data))]
+        );
+        // Back down for the older client, and up again: the same pinned set.
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&pinned, &mut wire);
+        }
+        let _up = ids::renumbering(old, Way::Up);
+        let back = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        assert_eq!(back.added, pinned.added);
+    }
+
+    #[test]
+    fn repairable_down_write_keeps_only_direct_counterparts() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        let old = ServerVersion::V1_21_11.ids().unwrap();
+        // Pinned 266 has no 1.21.11 counterpart (its stand-in is 794, 687 there):
+        // written down, it drops out instead of becoming a repair material.
+        let mut stored = Writer::new();
+        stored.varint(3); // two entries
+        stored.varint(266);
+        stored.varint(794);
+        let mut stack = Stack::new(1, 1);
+        stack
+            .added
+            .push((component::REPAIRABLE, Component::Raw(stored.data)));
+        let mut wire = Writer::new();
+        {
+            let _down = ids::renumbering(old, Way::Down);
+            Template::write(&stack, &mut wire);
+        }
+        let read = Template::read(&mut Reader::new(&wire.data)).unwrap();
+        let mut want = Writer::new();
+        want.varint(2); // one entry left
+        want.varint(687);
+        assert_eq!(
+            read.added,
+            vec![(component::REPAIRABLE, Component::Raw(want.data))]
+        );
+    }
+
+    #[test]
+    fn an_older_servers_exact_matchers_read_with_pinned_kinds() {
+        use crate::adapter::{
+            ServerVersion,
+            ids::{self, Way},
+        };
+        // Exact list: 1.21.11's dyed_color (42 there, 47 pinned) with its i32
+        // colour, then custom_data (0 in both) with an empty NBT; the partial
+        // list is empty. Read as pinned kinds, 42 would be the varint-shaped
+        // additional_trade_cost and the list would desync.
+        let mut bytes = vec![2, 42];
+        bytes.extend_from_slice(&0x1122_3344i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]);
+        let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+        let mut r = Reader::new(&bytes);
+        skip::component_matchers(&mut r).unwrap();
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn an_item_the_older_side_lacks_goes_as_no_stack_not_as_minus_one() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let old = ServerVersion::V1_21_5.ids().unwrap();
+        let _down = ids::renumbering(old, Way::Down);
+        let missing = (1..3000)
+            .find(|&id| ids::item(id) < 0)
+            .expect("an item 1.21.5 lacks");
+        let hashed = Some(Hashed {
+            item: missing,
+            count: 1,
+            added: Vec::new(),
+            removed: Vec::new(),
+        });
+        let mut w = Writer::new();
+        HashedSlot::write(&hashed, &mut w);
+        assert_eq!(w.data, [0]);
+    }
+
+    #[test]
+    fn stacks_the_older_side_lacks_are_left_out_of_a_bundle() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let _down = ids::renumbering(ServerVersion::V26_1.ids().unwrap(), Way::Down);
+        // Pinned 26 is sulfur, which 26.1 has no id for; pinned 1 is stone, which it has as 1.
+        let stacks = Component::Stacks(vec![Stack::new(26, 1), Stack::new(1, 2)]);
+        let mut w = Writer::new();
+        stacks.write(component::BUNDLE_CONTENTS, &mut w);
+        // The count of the stacks left, then stone as an ItemStackTemplate: item, count, no components.
+        assert_eq!(w.data, [1, 1, 2, 0, 0]);
+    }
     use crate::text::literal;
 
     fn round<T: PartialEq + std::fmt::Debug, C: Codec<T>>(v: T) {
@@ -1472,14 +1955,29 @@ mod tests {
         bytes
     }
 
-    /// Decodes `bytes` as a slot on a thread with the 2 MiB stack network threads get.
-    fn read_on_network_stack(bytes: Vec<u8>) -> Result<Option<Stack>> {
+    /// The stack network threads get: 2 MiB. The debug builds of Windows and of ARM64 targets have
+    /// frames larger than that budget allows for `MAX_NESTING` levels (their release builds fit, as
+    /// x86-64 Linux's builds do), so there it gets 4 MiB.
+    const NETWORK_STACK: usize =
+        if cfg!(all(any(windows, target_arch = "aarch64"), debug_assertions)) {
+            4
+        } else {
+            2
+        } << 20;
+
+    /// Runs `f` on a thread with the network threads' stack.
+    fn on_network_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
-            .stack_size(2 << 20)
-            .spawn(move || Slot::read(&mut Reader::new(&bytes)))
+            .stack_size(NETWORK_STACK)
+            .spawn(f)
             .unwrap()
             .join()
             .unwrap()
+    }
+
+    /// Decodes `bytes` as a slot on a thread with the network threads' stack.
+    fn read_on_network_stack(bytes: Vec<u8>) -> Result<Option<Stack>> {
+        on_network_stack(move || Slot::read(&mut Reader::new(&bytes)))
     }
 
     #[test]
@@ -1509,8 +2007,12 @@ mod tests {
         }
         assert_eq!(depth, MAX_NESTING);
         // A refused stack leaves nothing counted behind on its thread.
-        assert!(Slot::read(&mut Reader::new(&nested_bundles(MAX_NESTING as usize + 1))).is_err());
-        assert!(Slot::read(&mut Reader::new(&bytes)).unwrap().is_some());
+        on_network_stack(move || {
+            assert!(
+                Slot::read(&mut Reader::new(&nested_bundles(MAX_NESTING as usize + 1))).is_err()
+            );
+            assert!(Slot::read(&mut Reader::new(&bytes)).unwrap().is_some());
+        });
     }
 
     #[test]
@@ -1573,6 +2075,19 @@ mod tests {
         assert!(!rest.is_empty());
         let mut again = Writer::new();
         read.write(component::POTION_CONTENTS, &mut again);
+        assert_eq!(again.data, w.data);
+    }
+
+    #[test]
+    fn tooltip_style_reads_as_an_identifier() {
+        let mut w = Writer::new();
+        w.string("sunfall:rare");
+        let mut r = Reader::new(&w.data);
+        let read = Component::read(component::TOOLTIP_STYLE, &mut r).unwrap();
+        assert_eq!(read, Component::Ident("sunfall:rare".into()));
+        assert_eq!(r.remaining(), 0);
+        let mut again = Writer::new();
+        read.write(component::TOOLTIP_STYLE, &mut again);
         assert_eq!(again.data, w.data);
     }
 
@@ -1732,8 +2247,8 @@ mod tests {
 
     #[test]
     fn unknown_components_are_errors() {
-        // 122 is past DataComponents' last id (cushion_color, 121).
-        let bytes = [1, 5, 1, 0, 122];
+        // One past the last generated id (cushion_color) is not a component.
+        let bytes = [1, 5, 1, 0, component::NAMES.len() as u8];
         assert!(Slot::read(&mut Reader::new(&bytes)).is_err());
     }
 
@@ -1763,7 +2278,7 @@ mod tests {
 
     #[test]
     fn a_partial_profile_decodes_from_the_wire() {
-        // count 1, item 1, one added component of kind 72 (profile): a partial
+        // count 1, item 1, one added profile component: a partial
         // profile with an empty name, a UUID, one unsigned texture property
         // and an empty skin patch.
         let uuid = [
@@ -1837,12 +2352,21 @@ mod tests {
         // (one direct), a pot's sherds and a stew's effects: one server's
         // inventory, recipe book and advancements had them.
         for (hex, kind) in [
-            ("01bd0801003a0502", 58),
-            ("01890b01004a02200e000b6d696e6563726166743a7801790b", 74),
-            ("01880301004c01f60801000001be0c0100000001d30c010000", 76),
-            ("01a408010037020f6412a001", 55),
+            ("01bd0801003a0502", component::TRIM),
+            (
+                "01890b01004a02200e000b6d696e6563726166743a7801790b",
+                component::BANNER_PATTERNS,
+            ),
+            (
+                "01880301004c01f60801000001be0c0100000001d30c010000",
+                component::POT_DECORATIONS,
+            ),
+            (
+                "01a408010037020f6412a001",
+                component::SUSPICIOUS_STEW_EFFECTS,
+            ),
             // A goat horn's instrument by reference (InstrumentComponent's holder).
-            ("01bd0801003f02", 63),
+            ("01bd0801003f02", component::INSTRUMENT),
         ] {
             let bytes: Vec<u8> = (0..hex.len())
                 .step_by(2)
@@ -1852,15 +2376,17 @@ mod tests {
             let stack = Slot::read(&mut r).unwrap();
             assert_eq!(r.remaining(), 0, "component {kind}");
             let expected = |c: &Component| match kind {
-                58 => {
+                component::TRIM => {
                     *c == Component::Trim {
                         material: 4,
                         pattern: 1,
                     }
                 }
                 // night_vision for 100 ticks, poison for the default 160.
-                55 => *c == Component::StewEffects(vec![(15, 100), (18, 160)]),
-                63 => *c == Component::Instrument(1),
+                component::SUSPICIOUS_STEW_EFFECTS => {
+                    *c == Component::StewEffects(vec![(15, 100), (18, 160)])
+                }
+                component::INSTRUMENT => *c == Component::Instrument(1),
                 _ => matches!(c, Component::Raw(_)),
             };
             assert!(
@@ -1873,6 +2399,30 @@ mod tests {
             Slot::write(&stack, &mut w);
             assert_eq!(w.data, bytes, "component {kind}");
         }
+    }
+
+    #[test]
+    fn banner_layers_charge_the_packets_budget_not_a_fresh_one() {
+        // 100 layers of (pattern reference 1, colour 0).
+        let mut w = Writer::new();
+        w.varint(100);
+        for _ in 0..100 {
+            w.varint(1);
+            w.varint(0);
+        }
+        let read = |r: &mut Reader| Component::read(component::BANNER_PATTERNS, r).unwrap();
+        let mut fresh = Reader::new(&w.data);
+        assert!(
+            matches!(read(&mut fresh), Component::BannerPatterns(layers) if layers.len() == 100)
+        );
+        // With less than the layers' storage left in the packet's budget, the layers are
+        // not decoded into a fresh allowance: the component keeps its raw bytes instead.
+        let mut spent = Reader::new(&w.data);
+        spent.charge(crate::buf::MAX_PACKET_HEAP - 100).unwrap();
+        assert!(
+            matches!(read(&mut spent), Component::Raw(_)),
+            "banner layers decoded past the packet's remaining budget"
+        );
     }
 
     #[test]
@@ -1902,7 +2452,10 @@ mod tests {
             let mut can_break = vec![1, 1];
             can_break.extend_from_slice(&v.data);
             can_break.extend([0, 0, 0, 0]);
-            for (kind, bytes) in [(39, kinetic), (component::CAN_BREAK, can_break)] {
+            for (kind, bytes) in [
+                (component::KINETIC_WEAPON, kinetic),
+                (component::CAN_BREAK, can_break),
+            ] {
                 let read = slot(kind, &bytes);
                 if valid {
                     assert!(
@@ -1947,5 +2500,114 @@ mod tests {
             Slot::write(&stack, &mut w);
             assert_eq!(w.data, bytes);
         }
+    }
+
+    /// Until 26.1 damage_type, instrument (from 1.21.5), provides_trim_material, chicken/variant and
+    /// zombie_nautilus/variant are EitherHolders: a flag set for the holder goes before the pinned holder.
+    #[test]
+    fn either_holder_components_are_written_with_their_flag_for_older_clients() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let written = |version: ServerVersion, added: Vec<(i32, Component)>| {
+            let mut stack = Stack::new(1012, 1);
+            stack.added = added;
+            let mut w = Writer::new();
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            Slot::write(&Some(stack), &mut w);
+            w.data
+        };
+        let raw = |v: u8| Component::Raw(vec![v]);
+        // diamond is 898 in 1.21.11 (0x82 0x07); damage_type 8 and zombie_nautilus/variant 94.
+        assert_eq!(
+            written(
+                ServerVersion::V1_21_11,
+                vec![
+                    (component::DAMAGE_TYPE, raw(5)),
+                    (component::ZOMBIE_NAUTILUS_VARIANT, raw(4)),
+                ]
+            ),
+            [1, 0x82, 0x07, 2, 0, 8, 1, 5, 94, 1, 4]
+        );
+        // 1.21.5: diamond 845 (0xcd 0x06); instrument 52, provides_trim_material 53, chicken/variant 86
+        assert_eq!(
+            written(
+                ServerVersion::V1_21_5,
+                vec![
+                    (component::INSTRUMENT, Component::Instrument(2)),
+                    (component::PROVIDES_TRIM_MATERIAL, raw(6)),
+                    (component::CHICKEN_VARIANT, raw(7)),
+                ]
+            ),
+            [1, 0xcd, 0x06, 3, 0, 52, 1, 3, 53, 1, 6, 86, 1, 7]
+        );
+        // 1.21.4's instrument is a plain holder: diamond 836 (0xc4 0x06), instrument 50
+        assert_eq!(
+            written(
+                ServerVersion::V1_21_4,
+                vec![(component::INSTRUMENT, Component::Instrument(2))]
+            ),
+            [1, 0xc4, 0x06, 1, 0, 50, 3]
+        );
+        // 26.2 reads the pinned holders as they are: diamond 926 (0x9e 0x07), damage_type 8
+        assert_eq!(
+            written(ServerVersion::V26_2, vec![(component::DAMAGE_TYPE, raw(5))]),
+            [1, 0x9e, 0x07, 1, 0, 8, 5]
+        );
+    }
+    /// Until 26.1 every stack nested in a component is ItemStack.STREAM_CODEC, the count before the item
+    /// (a 1.21.11 client threw "Invalid tag id" on bundle_contents and container written item-first).
+    #[test]
+    fn stacks_nested_in_components_are_count_first_for_1_21_11() {
+        use crate::adapter::{ServerVersion, ids::Way};
+        let version = ServerVersion::V1_21_11;
+        let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+        // Pinned 1012 is diamond (898 = 0x82 0x07) in 1.21.11.
+        let inner = Stack::new(1012, 32);
+        let mut bundle = Stack::new(1012, 1);
+        bundle.added = vec![(
+            component::BUNDLE_CONTENTS,
+            Component::Stacks(vec![inner.clone()]),
+        )];
+        let mut w = Writer::new();
+        Slot::write(&Some(bundle), &mut w);
+        let bundle_id = ids::component(component::BUNDLE_CONTENTS) as u8;
+        assert_eq!(
+            w.data,
+            [1, 0x82, 0x07, 1, 0, bundle_id, 1, 32, 0x82, 0x07, 0, 0]
+        );
+        // A container: a count, then each slot an optional stack (0 for none).
+        let mut chest = Stack::new(1012, 1);
+        chest.added = vec![(
+            component::CONTAINER,
+            Component::Raw({
+                let mut raw = Writer::new();
+                let _pinned = ids::unrenumbered();
+                raw.varint(2);
+                raw.bool(false);
+                raw.bool(true);
+                Template::write(&inner, &mut raw);
+                raw.data
+            }),
+        )];
+        let mut w = Writer::new();
+        Slot::write(&Some(chest), &mut w);
+        let container_id = ids::component(component::CONTAINER) as u8;
+        assert_eq!(
+            w.data,
+            [
+                1,
+                0x82,
+                0x07,
+                1,
+                0,
+                container_id,
+                2,
+                0,
+                32,
+                0x82,
+                0x07,
+                0,
+                0
+            ]
+        );
     }
 }

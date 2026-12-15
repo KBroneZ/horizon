@@ -12,6 +12,7 @@ use super::{
     path::PathType,
 };
 use crate::containers::BlockEntity;
+use crate::health::Attack;
 use horizon_core::{geometry::Vec3, random::RandomSource};
 use std::collections::HashMap;
 
@@ -105,7 +106,7 @@ pub fn tear_down(m: &mut Mob, events: &mut Vec<MobEvent>) {
 /// `Creaking.hurtServer` for a heart-bound creaking: no damage, only the
 /// invulnerability animation and the heart's reaction. Returns whether the
 /// normal damage path should run.
-pub fn accepts_damage(m: &mut Mob, source: &Damage) -> bool {
+pub fn accepts_damage(m: &mut Mob, source: &Damage, attack: &Attack) -> bool {
     if !heart_bound(m) || source.kind.bypasses_invulnerability() {
         return true;
     }
@@ -114,19 +115,23 @@ pub fn accepts_damage(m: &mut Mob, source: &Damage) -> bool {
     }
     let by_player = source.attacker == Some(Who::Player);
     // The direct entity must be living or a projectile (or a player must be to blame).
-    let direct = matches!(
-        source.kind,
-        DamageKind::PlayerAttack
-            | DamageKind::MaceSmash
-            | DamageKind::Spear
-            | DamageKind::MobAttack
-            | DamageKind::Arrow
-            | DamageKind::Thrown
-            | DamageKind::Fireball
-            | DamageKind::WitherSkull
-            | DamageKind::WindCharge
-            | DamageKind::Thorns
-    );
+    let direct = attack.projectile.is_some()
+        // A command's explicit `by` entity, which the damage type cannot name.
+        || attack.direct.is_some_and(|id| id != 0)
+        || matches!(
+            source.kind,
+            DamageKind::PlayerAttack
+                | DamageKind::MaceSmash
+                | DamageKind::Spear
+                | DamageKind::MobAttack
+                | DamageKind::MobAttackNoAggro
+                | DamageKind::Arrow
+                | DamageKind::Thrown
+                | DamageKind::Fireball
+                | DamageKind::WitherSkull
+                | DamageKind::WindCharge
+                | DamageKind::Thorns
+        );
     if !direct && !by_player {
         return false;
     }
@@ -150,7 +155,7 @@ pub fn take_hurt(m: &mut Mob, w: &MobWorld) -> Option<([i32; 3], bool)> {
 /// `Mob.playHurtSound` of a heart-bound creaking: the ambient sound clock
 /// restarts and it sways.
 pub fn sway(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    m.ambient_timer = -m.kind.ambient_interval;
+    m.ambient_timer = m.kind.ambient_interval.wrapping_neg();
     m.voice("entity.creaking.sway", events);
 }
 /// `Creaking.doHurtTarget`: the attack animation (the sound is the
@@ -281,43 +286,62 @@ fn entity_action(m: &Mob, events: &mut Vec<MobEvent>) {
     });
 }
 /// `Creaking.activate`.
-fn activate(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    monster_brain::set_attack_target(m, Some(Who::Player));
-    entity_action(m, events);
-    m.voice("entity.creaking.activate", events);
-    m.extra.flag = true;
+fn activate(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if let super::TargetChange::Set(target) = w.change_target(m, true, Some(Who::Player)) {
+        monster_brain::set_attack_target(m, target);
+    }
+    activation_effects(m, true, events);
 }
 /// `Creaking.deactivate`.
-fn deactivate(m: &mut Mob, events: &mut Vec<MobEvent>) {
-    monster_brain::set_attack_target(m, None);
-    entity_action(m, events);
-    m.voice("entity.creaking.deactivate", events);
-    m.extra.flag = false;
+fn deactivate(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
+    if let super::TargetChange::Set(target) = w.change_target(m, true, None) {
+        monster_brain::set_attack_target(m, target);
+    }
+    activation_effects(m, false, events);
 }
-/// `LivingEntity.isLookingAtMe(player, 0.5, false, true, eyeY, y + 0.5,
-/// (eyeY + y) / 2)`: within the player's view cone and seen through
-/// transparent blocks.
+/// The independent game event, sound and active flag of either transition.
+fn activation_effects(m: &mut Mob, active: bool, events: &mut Vec<MobEvent>) {
+    entity_action(m, events);
+    m.voice(
+        if active {
+            "entity.creaking.activate"
+        } else {
+            "entity.creaking.deactivate"
+        },
+        events,
+    );
+    m.extra.flag = active;
+}
+/// `LivingEntity.isLookingAtMe(player, 0.5, false, true, eyeY,
+/// y + 0.5 * getScale(), (eyeY + y) / 2)`: within the player's view cone
+/// and seen through transparent blocks.
 fn looked_at_by(m: &Mob, w: &MobWorld) -> bool {
-    let Some(p) = &w.player else { return false };
+    let Some(p) = w.selected_player() else {
+        return false;
+    };
     let look = normalize(p.look);
     let eye = m.eye_y();
-    [eye, m.position.y + 0.5, (eye + m.position.y) / 2.0]
-        .into_iter()
-        .any(|y| {
-            let d = normalize([
-                m.position.x - p.position.x,
-                y - p.eye[1],
-                m.position.z - p.position.z,
-            ]);
-            let dot = look[0] * d[0] + look[1] * d[1] + look[2] * d[2];
-            if dot <= 0.5 {
-                return false;
-            }
-            // Player.hasLineOfSight(this, VISUAL, NONE, y).
-            let from = Vec3::new(p.position.x, p.eye[1], p.position.z);
-            let to = Vec3::new(m.position.x, y, m.position.z);
-            to.distance(from) <= 128.0 && w.visual_clear_between(from, to)
-        })
+    [
+        eye,
+        m.position.y + 0.5 * f64::from(m.model_scale()),
+        (eye + m.position.y) / 2.0,
+    ]
+    .into_iter()
+    .any(|y| {
+        let d = normalize([
+            m.position.x - p.position.x,
+            y - p.eye[1],
+            m.position.z - p.position.z,
+        ]);
+        let dot = look[0] * d[0] + look[1] * d[1] + look[2] * d[2];
+        if dot <= 0.5 {
+            return false;
+        }
+        // Player.hasLineOfSight(this, VISUAL, NONE, y).
+        let from = Vec3::new(p.position.x, p.eye[1], p.position.z);
+        let to = Vec3::new(m.position.x, y, m.position.z);
+        to.distance(from) <= 128.0 && w.visual_clear_between(from, to)
+    })
 }
 /// `Vec3.normalize`.
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -334,48 +358,51 @@ fn check_can_move(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool
     let active = is_active(m);
     if players.is_empty() {
         if active {
-            deactivate(m, events);
+            deactivate(m, w, events);
         }
         return true;
     }
     let mut potential = false;
-    if let Some(p) = w.player.as_ref().filter(|_| players.contains(&Who::Player)) {
-        // canAttack (not creative, spectator or dead) and not allied.
-        if p.alive && !p.creative && !p.spectator {
+    if let Some(p) = w
+        .selected_player()
+        .filter(|_| players.contains(&Who::Player))
+    {
+        // canAttack (not creative, spectator or dead) and not allied:
+        // `canAttack(player) && !isAlliedTo(player)`.
+        if p.alive && !p.creative && !p.spectator && !p.allies.contains(&m.id) {
             potential = true;
             // GAZE_DISGUISE_EQUIPMENT hides the player once the creaking is awake.
-            let disguised = super::enderman::wears_gaze_disguise(w, p);
+            let disguised = super::ai::wears_gaze_disguise(p.head.as_deref(), w);
             if (!active || !disguised) && looked_at_by(m, w) {
                 if active {
                     return false;
                 }
                 if m.distance_sqr(p.position) < ACTIVATION_RANGE_SQ {
-                    activate(m, events);
+                    activate(m, w, events);
                     return false;
                 }
             }
         }
     }
     if !potential && active {
-        deactivate(m, events);
+        deactivate(m, w, events);
     }
     true
 }
-/// `Creaking.playerIsStuckInYou`: the player's eyes inside it for more than 4 ticks.
-pub fn player_is_stuck(m: &mut Mob, eye: Option<[f64; 3]>) -> bool {
-    let Some(eye) = eye else {
-        m.extra.ints[STUCK] = 0;
-        return false;
-    };
+/// `Creaking.playerIsStuckInYou`: the eyes of a player in its
+/// `NEAREST_PLAYERS` (`eyes`) inside it for more than 4 ticks.
+pub fn player_is_stuck(m: &mut Mob, eyes: &[[f64; 3]]) -> bool {
     let b = m.bounds();
     let (lo, hi) = (b.min_position(), b.max_position());
     // AABB.contains: the far faces are outside.
-    let inside = eye[0] >= lo.x
-        && eye[0] < hi.x
-        && eye[1] >= lo.y
-        && eye[1] < hi.y
-        && eye[2] >= lo.z
-        && eye[2] < hi.z;
+    let inside = eyes.iter().any(|eye| {
+        eye[0] >= lo.x
+            && eye[0] < hi.x
+            && eye[1] >= lo.y
+            && eye[1] < hi.y
+            && eye[2] >= lo.z
+            && eye[2] < hi.z
+    });
     if inside {
         m.extra.ints[STUCK] += 1;
         m.extra.ints[STUCK] > 4
@@ -407,13 +434,6 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
 /// The creaking species exists in the species table.
 pub fn is_creaking(m: &Mob) -> bool {
     m.species() == Species::Creaking
-}
-/// The part of `Entity.canUsePortal` a mob's own state decides: it is alive,
-/// it is not a boss that never travels, and — over `Monster.canUsePortal` —
-/// it is not a creaking bound to a heart (`Creaking.canUsePortal`). The
-/// rides and the players a side carries are the caller's half.
-pub fn mob_can_use_portal(m: &Mob) -> bool {
-    m.alive() && m.species() != Species::Wither && can_use_portal(m)
 }
 /// `Creaking.canUsePortal`: a creaking bound to a heart never travels through
 /// a portal, since its heart stays behind; one without a heart goes through
@@ -463,8 +483,26 @@ mod tests {
     use crate::mobs::sensor_scan_tests::kind;
     use std::sync::Arc;
 
+    fn with_world(
+        others: &[super::super::Seen],
+        f: impl FnOnce(&MobWorld<'_>, &super::super::MobTypes),
+    ) -> bool {
+        if let Some(root) = std::env::var_os("HORIZON_TEST_RESOURCES") {
+            crate::mobs::world::with_resource_test_world(
+                std::path::Path::new(&root),
+                others,
+                true,
+                true,
+                |_, _| {},
+                f,
+            )
+        } else {
+            crate::mobs::world::with_test_world(others, f)
+        }
+    }
+
     /// Creaking.activate and deactivate post ENTITY_ACTION, for the sculk sensors and
-    /// wardens nearby.
+    /// wardens nearby, independently of whether their target change is accepted.
     #[test]
     fn activating_and_deactivating_post_entity_action() {
         let mut m = creaking();
@@ -476,11 +514,206 @@ mod tests {
             })
         };
         let mut events = Vec::new();
-        activate(&mut m, &mut events);
+        activation_effects(&mut m, true, &mut events);
         assert!(action(&events), "activating posts entity_action");
         let mut events = Vec::new();
-        deactivate(&mut m, &mut events);
+        activation_effects(&mut m, false, &mut events);
         assert!(action(&events), "deactivating posts entity_action");
+    }
+
+    /// `Creaking.checkCanMove`: `canAttack(player) && !isAlliedTo(player)` —
+    /// a player on the creaking's team neither freezes nor activates it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_allied_player_neither_freezes_nor_activates_a_creaking() {
+        let others = [creaking().seen(None, &crate::items::Items::empty())];
+        assert!(with_world(&others, |world, types| {
+            let staring = |allied: bool, active: bool| {
+                let mut m = Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:creaking"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                monster_brain::init(&mut m, 0);
+                monster_brain::mem(&mut m)
+                    .nearest_players
+                    .set_list(vec![Who::Player]);
+                m.extra.flag = active;
+                let mut p = crate::mobs::world::test_player(Vec3::new(2.5, 64.0, 0.5));
+                if allied {
+                    p.allies = Arc::new(std::collections::HashSet::from([1]));
+                }
+                let dy = m.eye_y() - p.eye[1];
+                let len = (4.0 + dy * dy).sqrt();
+                p.look = [-2.0 / len, dy / len, 0.0];
+                let mut world = world.clone();
+                world.player = Some(p);
+                let can_move = check_can_move(&mut m, &world, &mut Vec::new());
+                (can_move, is_active(&m))
+            };
+            assert_eq!(
+                staring(false, false),
+                (false, true),
+                "a staring stranger activates an inactive creaking"
+            );
+            assert_eq!(
+                staring(false, true),
+                (false, true),
+                "a staring stranger freezes an active creaking"
+            );
+            assert_eq!(
+                staring(true, true),
+                (true, false),
+                "an allied starer does not freeze the creaking"
+            );
+            assert_eq!(
+                staring(true, false),
+                (true, false),
+                "an allied starer does not activate the creaking"
+            );
+        }));
+    }
+
+    /// `Creaking.checkCanMove`'s middle gaze sample is
+    /// `getY() + 0.5 * getScale()`. The player stands 0.1 blocks away at the
+    /// scale-8 sample's height (y + 4), looking straight at it, so at
+    /// scale 8 only that sample is inside the view cone (every other sample
+    /// is over 80° off), while at scale 1 every sample is.
+    #[test]
+    #[ignore = "daily"]
+    fn a_scaled_creaking_is_seen_at_its_scaled_mid_height() {
+        let others = [creaking().seen(None, &crate::items::Items::empty())];
+        assert!(with_world(&others, |world, types| {
+            let seen_at_scale = |scale: f32| {
+                let mut m = Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:creaking"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                m.extra.model_scale = scale;
+                monster_brain::init(&mut m, 0);
+                monster_brain::mem(&mut m)
+                    .nearest_players
+                    .set_list(vec![Who::Player]);
+                let mut p = crate::mobs::world::test_player(Vec3::new(0.6, 68.0 - 1.62, 0.5));
+                p.look = [-1.0, 0.0, 0.0];
+                let mut world = world.clone();
+                world.player = Some(p);
+                let can_move = check_can_move(&mut m, &world, &mut Vec::new());
+                (can_move, is_active(&m))
+            };
+            assert_eq!(
+                seen_at_scale(8.0),
+                (false, true),
+                "seen at the scaled mid sample: freezes and activates"
+            );
+            assert_eq!(
+                seen_at_scale(1.0),
+                (true, false),
+                "the same player and aim see nothing at scale 1"
+            );
+        }));
+    }
+
+    struct TargetHook {
+        outcome: super::super::TargetChange,
+        calls: std::sync::Mutex<Vec<(bool, Option<Who>)>>,
+    }
+    impl super::super::MobHooks for TargetHook {
+        fn enderman_anger_suppressed(&self, _: u32, _: &super::super::PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, _: u32, rule: bool) -> bool {
+            rule
+        }
+        fn grief_hooked(&self) -> bool {
+            false
+        }
+        fn living_visibility(&self, _: &super::super::PlayerView, _: u32, visibility: f64) -> f64 {
+            visibility
+        }
+        fn living_change_target(
+            &self,
+            _: &mut Mob,
+            _: &MobWorld<'_>,
+            brain: bool,
+            proposed: Option<Who>,
+        ) -> super::super::TargetChange {
+            self.calls.lock().unwrap().push((brain, proposed));
+            self.outcome
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn activation_target_hook_cancels_and_redirects_without_suppressing_side_effects() {
+        use super::super::TargetChange;
+        let others = [creaking().seen(None, &crate::items::Items::empty())];
+        assert!(with_world(&others, |world, _| {
+            for outcome in [
+                TargetChange::Keep,
+                TargetChange::Set(Some(Who::Mob(1))),
+                TargetChange::Set(Some(Who::Mob(999))),
+                TargetChange::Set(None),
+            ] {
+                for activating in [true, false] {
+                    let hook = TargetHook {
+                        outcome,
+                        calls: Default::default(),
+                    };
+                    let mut world = world.clone();
+                    world.mob_hooks = Some(&hook);
+                    let mut m = creaking();
+                    m.id = 2;
+                    let previous = (!activating).then_some(Who::Player);
+                    monster_brain::set_attack_target(&mut m, previous);
+                    let expected = match outcome {
+                        TargetChange::Keep | TargetChange::Set(Some(Who::Mob(999))) => previous,
+                        TargetChange::Set(target) => target,
+                    };
+                    let mut events = Vec::new();
+                    if activating {
+                        activate(&mut m, &world, &mut events);
+                    } else {
+                        deactivate(&mut m, &world, &mut events);
+                    }
+                    assert_eq!(monster_brain::attack_target(&m), expected);
+                    assert_eq!(m.ai.target, expected);
+                    assert_eq!(is_active(&m), activating);
+                    assert!(events.iter().any(|event| matches!(
+                        event,
+                        MobEvent::GameEvent {
+                            event: "minecraft:entity_action",
+                            source: 2,
+                            ..
+                        }
+                    )));
+                    let sound = if activating {
+                        "entity.creaking.activate"
+                    } else {
+                        "entity.creaking.deactivate"
+                    };
+                    assert!(
+                        events.iter().any(
+                            |event| matches!(event, MobEvent::Sound(name, ..) if *name == sound)
+                        )
+                    );
+                    assert_eq!(
+                        *hook.calls.lock().unwrap(),
+                        [(true, activating.then_some(Who::Player))]
+                    );
+                    hook.calls.lock().unwrap().clear();
+                    m.extra.flag = false;
+                    assert!(check_can_move(&mut m, &world, &mut events));
+                    assert!(
+                        hook.calls.lock().unwrap().is_empty(),
+                        "an inactive creaking with no players changes no target"
+                    );
+                }
+            }
+        }));
     }
 
     /// A creaking with no heart bound to it, at the origin.
@@ -511,11 +744,13 @@ mod tests {
 
     #[test]
     fn a_creaking_with_no_heart_hurts_like_a_monster() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
         // Creaking.hurtServer: without a home the blow goes to
         // Monster.hurtServer, whose getHurtSound is the hostile hurt — not
         // the generic one.
         let mut m = creaking();
-        assert!(m.damage(1.0, Damage::player([0.0, 0.0, 1.0])));
+        assert!(m.damage(level, 1.0, Damage::player([0.0, 0.0, 1.0])));
         assert_eq!(
             hurt_sounds(&m),
             ["entity.hostile.hurt"],
@@ -523,14 +758,38 @@ mod tests {
         );
     }
 
+    /// `Creaking.hurtServer`: a `Projectile`'s direct entity gets through the
+    /// heart's guard, and a thrown trident is one.
+    #[test]
+    fn a_trident_starts_a_heart_bound_creaking_invulnerability_animation() {
+        let mut m = creaking();
+        m.extra.home = Some([0, 64, 0]);
+        let attack = Attack {
+            projectile: Some(2),
+            projectile_is_arrow: true,
+            ..Default::default()
+        };
+        assert!(!accepts_damage(
+            &mut m,
+            &Damage::of(DamageKind::Trident),
+            &attack
+        ));
+        assert!(
+            m.extra.ints[INVULNERABLE] > 0,
+            "the hit starts the invulnerability animation"
+        );
+    }
+
     #[test]
     fn a_heart_bound_creaking_sways_when_a_blow_gets_through() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
         // Only #bypasses_invulnerability reaches a bound creaking
         // (Creaking.hurtServer hands those straight to Monster), and that is
         // the blow whose hurt sound Creaking.getHurtSound answers with the sway.
         let mut m = creaking();
         m.extra.home = Some([0, 64, 0]);
-        assert!(m.damage(1.0, Damage::of(DamageKind::OutOfWorld)));
+        assert!(m.damage(level, 1.0, Damage::of(DamageKind::OutOfWorld)));
         assert_eq!(
             hurt_sounds(&m),
             ["entity.creaking.sway"],
@@ -540,6 +799,8 @@ mod tests {
 
     #[test]
     fn a_giant_hurts_and_dies_like_a_monster() {
+        let mut test_level = crate::health::TestLevel::new(0);
+        let level = &mut test_level.level();
         // Giant overrides none of Monster's sounds, so its hurt and death are
         // the hostile pair.
         let mut m = creaking();
@@ -548,13 +809,17 @@ mod tests {
         k.species = Species::Giant;
         k.sounds = ["", "entity.generic.hurt", "entity.generic.death"];
         m.health = 100.0;
-        assert!(m.damage(1.0, Damage::player([0.0, 0.0, 1.0])));
+        assert!(m.damage(level, 1.0, Damage::player([0.0, 0.0, 1.0])));
         assert_eq!(hurt_sounds(&m), ["entity.hostile.hurt"], "a giant's hurt");
         m.outbox.clear();
         // The invulnerability frames are over: the next blow is a full one.
         m.invulnerable = 0;
-        assert!(m.damage(200.0, Damage::player([0.0, 0.0, 1.0])));
+        assert!(m.damage(level, 200.0, Damage::player([0.0, 0.0, 1.0])));
         assert!(!m.alive());
         assert_eq!(hurt_sounds(&m), ["entity.hostile.death"], "a giant's death");
     }
 }
+
+#[cfg(test)]
+#[path = "gaze_disguise_tests.rs"]
+mod gaze_disguise_tests;

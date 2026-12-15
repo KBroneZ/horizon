@@ -71,7 +71,9 @@ Cases:
 - osk_sign_done: on a sign Done (Menu) closes the sign with what was typed, as its Done button.
 - osk_chat_suggestions: over chat with the keyboard open, RT fills in the selected command suggestion (Tab) and the
   right stick picks another first (Up and Down), without closing the keyboard.
-Needs built fast binaries (`cargo build --profile fast -p horizon-client -p horizon-client-lib --bins`)
+- osk_labels: the on-screen keyboard over chat draws its keys' labels, in Horizon's look and with no menu style given
+  (`HORIZON_MENU_STYLE=vanilla`, where the overlays have no fonts of their own and use the pack's).
+Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-client-lib --bins`)
 and prepared resources in .local/horizon-client/26.3. Exit status 0 when every case passes.
 - radial_commit: holding the opener shows the overlay and pauses nothing; the stick selects; releasing runs the action once.
 - radial_no_selection: a release with nothing selected, after retention ran out, or on an empty slot runs nothing.
@@ -149,8 +151,9 @@ class Game:
         for folder in homes.values():
             folder.mkdir()
         self.game_home = homes['HORIZON_HOME']
-        # A first launch shows the accessibility onboarding before the title.
-        (self.game_home / 'options.txt').write_text('onboardAccessibility:false\n')
+        # A first launch shows the accessibility onboarding before the title. The checks click
+        # widget ids, slugs of the drawn (translated) label: pin English.
+        (self.game_home / 'options.txt').write_text('onboardAccessibility:false\nlang:en_us\n')
         if seed:
             seed(self.game_home)
         self.env = {**lab.game_env(**homes), **(env or {})}
@@ -546,7 +549,9 @@ def settings_pages(args, name):
             game.wait_targets()
             menu = game.menu()
             check(menu['undeclared'] == [], f"undeclared on {page}: {menu['undeclared']}")
-            check(declared(game).get('Done') is True, f'{page} declares {declared(game)}')
+            # The page's way out: Done, or Back on Mods.
+            leave = 'Back' if page == 'mods' else 'Done'
+            check(declared(game).get(leave) is True, f'{page} declares {declared(game)}, not {leave}')
         # A Graphics page's Done, drawn its own way, is pressed by B.
         game.ctl('options', 'graphics')
         time.sleep(SETTLE)
@@ -1622,7 +1627,6 @@ STUDIO_RECORDINGS, STUDIO_BUTTONS = 12, 3
 EXTRAS_ABOUT = 'Optional additions, all off by default'
 AUTO_RECONNECT = 'Auto-reconnect'
 AUTO_RECONNECT_ABOUT = 'Rejoins a server after a lost connection or a restart'
-FIRST_EXTRA = 'Own name tag'
 LAST_MENU_EXTRA = 'Resource pack browser'
 GREYED_EXTRA = 'Sort key'
 ROW_WALK = 40
@@ -1631,6 +1635,18 @@ ROW_WALK = 40
 def label_of(game, text):
     """The widget whose label has this in it, or None while the list hides it."""
     return next((w for w in game.widgets() if text in w.get('label', '')), None)
+
+
+def first_extra(game):
+    """Where the list's first row that takes the focus is, with the list at its top. Extras get added above the
+    others, so the cases ask the page instead of naming one. A row is as wide as the Mods note and in line with it."""
+    note = label_of(game, ZOOM_INSTALL)
+    if note is None:
+        return None
+    left, _, width, _ = note['bounds']
+    rows = [tuple(w['bounds']) for w in game.widgets()
+            if w.get('enabled') and w['bounds'][0] == left and w['bounds'][2] == width]
+    return min(rows, key=lambda rect: rect[1], default=None)
 
 
 def ring_on(game, rect):
@@ -1664,8 +1680,10 @@ def extras_shell(args, name):
         shot(game, 'extras-open')
 
         # From the search field across to the first row, then down: a greyed row is stepped over, hidden rows scroll in.
+        first = first_extra(game)
+        check(first is not None, f'no row to reach: {labels(game)}')
         game.pad('right')
-        check(FIRST_EXTRA in (game.focused_label() or ''), f'the D-pad never reached {FIRST_EXTRA}: {game.focused_label()}')
+        check(game.focus() == first, f'right from the search field went to {game.focus()}, not the first row {first}')
         # A presses with a click: the row it pressed doesn't stay lit once the focus moves on.
         game.pad('south')
         pressed = game.focus()
@@ -1839,17 +1857,23 @@ def extras_shell_edges(args, name):
         time.sleep(SETTLE)
         game.wait_targets()
         check((game.menu()['focus'] or {}).get('kind') == 'field', f"Extras opened on {game.menu()['focus']}")
+        first = first_extra(game)
+        check(first is not None, f'no row to reach: {labels(game)}')
         game.pad('down')
-        check(FIRST_EXTRA in (game.focused_label() or ''),
-              f'down from the search field went to {game.focused_label()}, not {FIRST_EXTRA}')
+        check(game.focus() == first, f'down from the search field went to {game.focus()}, not the first row {first}')
 
-        # The right stick moves the list until the focused row's middle is above the list's top.
+        # The first row is a switch, off. The right stick moves the list until its middle is above the list's top: a notch
+        # moves further than half a row, so only a row whose place at the list's top is known lands there.
         note = label_of(game, ZOOM_INSTALL)
         check(note is not None, f'no Mods note to find the list by: {labels(game)}')
-        if not note or FIRST_EXTRA not in (game.focused_label() or ''):
+        if not note:
             return check.failures
         top = note['bounds'][1] - GROUP_NAME_H
-        before = game.focused_label()
+        before = game.focused_label() or ''
+        switch = before.removesuffix(': Off')
+        check(switch != before, f'the first row is no switch that is off: {before}')
+        if game.focus() != first or switch == before:
+            return check.failures
         for _ in range(STICK_NOTCHES):
             focus = game.focus()
             if not focus or focus[1] + focus[3] / 2 < top:
@@ -1864,8 +1888,7 @@ def extras_shell_edges(args, name):
         shown = game.focus()
         check(shown and shown[1] >= top, f'A did not scroll the row into view under {top}: {shown}')
         after = game.focused_label()
-        check(after and after != before and after.split(':')[0] == before.split(':')[0],
-              f'A on the half-hidden row left it {before} -> {after}')
+        check(after == f'{switch}: On', f'A on the half-hidden row left it {before} -> {after}')
         shot(game, 'extras-revealed')
     finally:
         game.quit()
@@ -2358,6 +2381,54 @@ def prompt_dialog_field(args, name):
         game.quit()
     return check.failures
 
+
+# The on-screen keyboard's layout in dp (`osk.rs`, `Keyboard::draw`) and the dp scale (`ui_theme::Ui::new`).
+OSK_UNIT, OSK_GAP, OSK_KEY_H, OSK_EDGE = 50, 6, 38, 16
+OSK_WIDTH = 10 * OSK_UNIT + 9 * OSK_GAP
+DP_WINDOW = (1040, 700)
+# A label's ink against the dark key plates: every channel this bright, and at least this many pixels of it.
+LABEL_INK, LABEL_PIXELS = 200, 12
+# Keys away from the focus (on Q): Y in the letters row, Space in the bottom row; (row, left unit, units wide).
+LABELLED_KEYS = {'Y': (1, 5, 1), 'Space': (4, 3, 4)}
+
+
+def label_pixels(rows, width, channels, row, left, units):
+    """How many bright pixels the keyboard (at the top, as over chat) draws inside one key's plate."""
+    height = len(rows)
+    density = min(max(min(width / DP_WINDOW[0], height / DP_WINDOW[1]), 1.0), 4.0)
+    x0 = round((width / density - OSK_WIDTH) / 2)
+    x = x0 + left * (OSK_UNIT + OSK_GAP)
+    y = OSK_EDGE + row * (OSK_KEY_H + OSK_GAP)
+    w = units * OSK_UNIT + (units - 1) * OSK_GAP
+    bright = 0
+    for py in range(int((y + 2) * density), int((y + OSK_KEY_H - 2) * density)):
+        line = rows[py]
+        for px in range(int((x + 2) * density), int((x + w - 2) * density)):
+            if min(line[px * channels:px * channels + 3]) >= LABEL_INK:
+                bright += 1
+    return bright
+
+
+def osk_labels(args, name):
+    failures = []
+    for look, env in (('horizon', None), ('vanilla', {'HORIZON_MENU_STYLE': 'vanilla'})):
+        game = Game(args, f'{name}-{look}', world=True, env=env)
+        check = Check()
+        try:
+            game.pad('up')
+            time.sleep(SETTLE)
+            check(game.menu()['keyboard'], f'{look}: the keyboard did not open over chat')
+            path = game.home / 'keyboard.png'
+            game.ctl('screenshot', path, timeout=120)
+            shot(game, f'osk-labels-{look}')
+            rows, width, channels = png_rows(path)
+            for key, (row, left, units) in LABELLED_KEYS.items():
+                ink = label_pixels(rows, width, channels, row, left, units)
+                check(ink >= LABEL_PIXELS, f'{look}: the {key} key draws no label ({ink} bright pixels)')
+        finally:
+            game.quit()
+        failures += check.failures
+    return failures
 
 def walk_to_field(game, check):
     """The D-pad, towards the screen's text field."""
@@ -3390,6 +3461,30 @@ def gameplay_guide(args, name):
             rows = rows_on(block, item)
             shown = [c for b, c in rows if b == 'lt']
             check(shown == wanted, f'{item} on {block}: {rows}')
+        # Sneak latched (the stick click toggles it on a pad): with something in a hand the click
+        # skips the door and places the item, so the row says Place; an empty hand still uses it.
+        game.pad('rs')
+        left, _ = guide(game)
+        check(('rs', 'stand') in left, f'sneak did not latch: {left}')
+        before = (at[0], at[1], at[2] - 1)  # the door's face toward the player
+        for item, wanted in (('stone', ['place']), ('air', ['use'])):
+            rows = rows_on('oak_door', item)
+            shown = [c for b, c in rows if b == 'lt']
+            check(shown == wanted, f'sneaking, {item} on a door: {rows}')
+            # What LT does is what the row said. A tap: held, the use repeats every 4 ticks.
+            game.ctl('pad', 'trigger', 'left', 1)
+            time.sleep(0.1)
+            game.ctl('pad', 'trigger', 'left', 0)
+            time.sleep(SETTLE)
+            door = game.ctl('block', *at)['state']
+            placed = game.ctl('block', *before)['block']
+            if item == 'stone':
+                check('open=false' in door and placed == 'minecraft:stone',
+                      f'sneaking LT with stone: door {door}, in front {placed}')
+            else:
+                check('open=true' in door, f'sneaking LT with an empty hand: door {door}')
+            game.ctl('command', f'fill {before[0]} {before[1]} {before[2] - 1} {before[0]} {before[1]} {before[2]} air')
+        game.pad('rs')
         give('air')
 
         game.ctl('command', 'gamemode survival')
@@ -4697,6 +4792,7 @@ CASES = {'idle_a': idle_a, 'idle_b': idle_b, 'idle_x': idle_x, 'release': releas
          'prompt_dialog': prompt_dialog,
          'prompt_dialog_field': prompt_dialog_field,
          'prompt_keeps_typing': prompt_keeps_typing,
+         'osk_labels': osk_labels,
          'prompt_keeps_crosshair': prompt_keeps_crosshair,
          'osk_social': osk_social,
          'osk_book': osk_book,
@@ -4742,7 +4838,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--game', type=Path, default=lab.cargo_target() / f'fast/horizon-client{EXE}')
     parser.add_argument('--ctl', type=Path, default=lab.cargo_target() / f'fast/horizon-ctl{EXE}')
-    parser.add_argument('--resources', type=Path, default=ROOT / '.local/horizon-client/26.3')
+    parser.add_argument('--resources', type=Path, default=lab.RESOURCES)
     parser.add_argument('--only', nargs='*', choices=sorted(CASES), help='run only these cases')
     parser.add_argument('--shots', type=Path, help='keep screenshots in this folder')
     parser.add_argument('--jobs', type=int, default=1, help='cases at once; each has its own game and home')

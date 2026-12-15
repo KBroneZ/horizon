@@ -6,7 +6,7 @@ use crate::{
     buf::{BitSet, Bytes, Codec, Longs, Reader, VarInt, Writer},
     packet,
 };
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 /// Blocks: 16^3 entries; biomes: 4^3 entries per section.
 pub const BLOCKS: usize = 4096;
@@ -113,7 +113,12 @@ impl Paletted {
             vec![r.varint()?]
         } else {
             let n = r.count(1 << bits)?;
-            (0..n).map(|_| r.varint()).collect::<Result<_>>()?
+            let mut palette = r.vec_for(n)?;
+            for _ in 0..n {
+                Reader::grow_charged(&mut palette, n);
+                palette.push(r.varint()?);
+            }
+            palette
         };
         let n = storage_len(bits, strategy.entries());
         if prefixed && r.count(r.remaining() / 8)? != n {
@@ -303,8 +308,7 @@ packet!(
 pub struct Heightmaps;
 impl Codec<Vec<(i32, Vec<i64>)>> for Heightmaps {
     fn read(r: &mut Reader) -> Result<Vec<(i32, Vec<i64>)>> {
-        let n = r.count(16)?;
-        (0..n).map(|_| Ok((r.varint()?, r.long_array()?))).collect()
+        r.collect(16, |r| Ok((r.varint()?, r.long_array()?)))
     }
     fn write(v: &Vec<(i32, Vec<i64>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -344,19 +348,19 @@ pub struct Layers;
 impl Codec<Vec<Vec<u8>>> for Layers {
     fn read(r: &mut Reader) -> Result<Vec<Vec<u8>>> {
         let n = r.count(r.remaining())?;
-        (0..n)
-            .map(|_| {
-                let layer = r.byte_array(2048)?;
-                if layer.len() == 2048 {
-                    Ok(layer)
-                } else {
-                    Err(crate::Error::new(format!(
-                        "DataLayer should be 2048 bytes not: {}",
-                        layer.len()
-                    )))
-                }
-            })
-            .collect()
+        let mut layers = r.vec_for(n)?;
+        for _ in 0..n {
+            let layer = r.byte_array(2048)?;
+            if layer.len() != 2048 {
+                return Err(crate::Error::new(format!(
+                    "DataLayer should be 2048 bytes not: {}",
+                    layer.len()
+                )));
+            }
+            Reader::grow_charged(&mut layers, n);
+            layers.push(layer);
+        }
+        Ok(layers)
     }
     fn write(v: &Vec<Vec<u8>>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -412,6 +416,57 @@ pub fn nibble(layer: &[u8], i: usize) -> u8 {
         .get(i >> 1)
         .map_or(0, |b| if i & 1 == 0 { b & 15 } else { b >> 4 })
 }
+
+// Generated retained-allocation traversals; regenerate with protocol-retained-gen.
+impl crate::retained::OwnedHeap for Strategy {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Blocks => 0usize,
+            Self::Biomes => 0usize,
+        }
+    }
+}
+impl crate::retained::OwnedHeap for Paletted {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            bits,
+            palette,
+            data,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(bits))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(palette))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(data))
+    }
+}
+impl crate::retained::OwnedHeap for Section {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            non_empty,
+            fluids,
+            states,
+            biomes,
+        } = self;
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(non_empty))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(fluids))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(states))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(biomes))
+    }
+}
+impl crate::retained::OwnedHeap for Heightmaps {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+impl crate::retained::OwnedHeap for Layers {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self = self;
+        0usize
+    }
+}
+// End generated retained traversals.
 
 #[cfg(test)]
 mod tests {

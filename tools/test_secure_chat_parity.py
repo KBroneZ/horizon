@@ -40,9 +40,10 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
+    from . import fast_bins, lab, oracle_harness as oh, test_rust_parity as base
     from .test_dedicated_server_parity import Server
 except ImportError:
+    import fast_bins
     import lab
     import oracle_harness as oh
     import test_rust_parity as base
@@ -190,11 +191,14 @@ def status(port):
 CHAT_LINE = re.compile(r'^\[\d\d:\d\d:\d\d\] \[([^\]]+)\]: (.*(?:<\w+>|\[Not Secure\]|\[\w+\] |\* \w+ |secure chat|'
                        r'signable|Signed command|acknowledgement|profile key|chat session|expired chat|lost connection|'
                        r'Disconnecting).*)$')
+HORIZON_ONLY_CHAT_GUARD_WARNING = "Horizon's own filter moved to the chat_guard server mod"
 
 
 def chat_lines(lines):
     out = []
     for line in lines:
+        if HORIZON_ONLY_CHAT_GUARD_WARNING in line:
+            continue
         if m := CHAT_LINE.match(line):
             text = re.sub(r'/127\.0\.0\.1:\d+', '/127.0.0.1:_', m.group(2))
             out.append(f'[{m.group(1).rsplit("/", 1)[-1]}] {text}')
@@ -208,6 +212,11 @@ def run_side(label, scenario, command, directory, client):
     props = dict(PROPERTIES, **SCENARIOS[scenario], **{'server-port': str(port)})
     (directory / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
     (directory / 'eula.txt').write_text('eula=true\n')
+    # Horizon's own filter is the chat_guard mod now; without it a Horizon server
+    # warns at start that nothing is filtered. Turn it (and the word list behind
+    # text_allowed) off, as the warning itself instructs, so the unrelated
+    # migration notice stays out of the compared chat logs. Vanilla ignores the file.
+    (directory / 'server.toml').write_text('[chat_filter]\nenabled = false\n')
     # Alice and Carol are operators (/say needs it), by their ids.
     ops = [{'uuid': dashed(player_id(name, scenario)), 'name': name, 'level': 4, 'bypassesPlayerLimit': False}
            for name in ('Alice', 'Carol')]
@@ -254,7 +263,7 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-sourcepath',
                    lab.ROOT / 'mods/horizon/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], build,
+    oh.run_logged(fast_bins.command('horizon-client'), build,
                   'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
@@ -268,7 +277,7 @@ def main():
     servers = {
         'vanilla': ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
                     '-cp', dependencies, 'net.minecraft.server.Main', 'nogui'],
-        'horizon': [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui'],
+        'horizon': [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui'],
     }
 
     def client(port, scenario, out):

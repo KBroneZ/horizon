@@ -1,7 +1,7 @@
 //! The methods of vanilla's management protocol (`management.rs`), as vanilla 26.3's `methods/*Service` answer
 //! them: the players, the server's state, and the lists. Kicks, saves and messages go through the game's
 //! console, so they log and save as an operator's command would; the lists change through the game's
-//! `management` request (game/dedicated/management.rs), which finds the players and sends the shut-out away as
+//! `management` request (game/interface/dedicated/management.rs), which finds the players and sends the shut-out away as
 //! vanilla's services do.
 
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
     management::{self, Failure, INTERNAL_ERROR, invalid_params},
 };
 use horizon_platform::server_files::properties::{ServerProperties, SystemEntropy};
+use horizon_server_launch::config;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -423,12 +424,15 @@ fn component(message: &Value) -> Option<Value> {
         let mut c = json!({ "translate": key });
         // Vanilla's Message takes its parameters as strings: plain text here too, never a
         // selector, score or nbt component that tellraw would resolve with the console's rights.
-        if let Some(with) = message["translatableParams"].as_array() {
-            c["with"] = Value::Array(
-                with.iter()
-                    .map(|p| json!({ "text": p.as_str().unwrap_or_default() }))
-                    .collect(),
-            );
+        // Its codec reads them leniently (`lenientOptionalFieldOf`): one entry that is not a string
+        // and the message has no parameters at all.
+        let params = message["translatableParams"].as_array().and_then(|with| {
+            with.iter()
+                .map(|p| p.as_str().map(|text| json!({ "text": text })))
+                .collect::<Option<Vec<_>>>()
+        });
+        if let Some(with) = params {
+            c["with"] = Value::Array(with);
         }
         return Some(c);
     }
@@ -443,6 +447,10 @@ fn component(message: &Value) -> Option<Value> {
 /// old one when the heartbeat cannot be rescheduled (`management::set_heartbeat_seconds`), which keeps
 /// nothing.
 fn status_heartbeat_interval(shared: &Shared, seconds: i32) -> Result<Value, Failure> {
+    let path = shared.dir.join(crate::config::PROPERTIES);
+    let stored = ServerProperties::from_file(&path, &mut SystemEntropy::default())
+        .and_then(|p| p.update("status-heartbeat-interval", seconds.to_string()))
+        .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
     if !management::set_heartbeat_seconds(shared, seconds) {
         crate::supervisor::note(
             shared,
@@ -460,10 +468,6 @@ fn status_heartbeat_interval(shared: &Shared, seconds: i32) -> Result<Value, Fai
         );
         return Ok(json!(management::heartbeat_seconds(shared)));
     }
-    let path = shared.dir.join(crate::config::PROPERTIES);
-    let stored = ServerProperties::from_file(&path, &mut SystemEntropy::default())
-        .and_then(|p| p.update("status-heartbeat-interval", seconds.to_string()))
-        .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
     stored
         .store(&path)
         .map_err(|e| (INTERNAL_ERROR, Some(e.to_string())))?;
@@ -513,6 +517,28 @@ struct Game<'a> {
     shared: &'a Shared,
 }
 
+/// Stores a panel allowlist toggle in the typed `[server]` setting the panel
+/// reads back (`whitelist`, which becomes vanilla's `white-list`). `[properties]`
+/// only holds extra keys, so a toggle written there reached neither this
+/// launcher nor the game.
+fn mirror_allowlist(dir: &std::path::Path, setting: &str, value: bool) -> Result<(), String> {
+    config::update(
+        dir,
+        "server",
+        allowlist_field(setting),
+        toml::Value::Boolean(value),
+    )
+}
+
+/// The `server.toml` field a panel allowlist toggle stores.
+fn allowlist_field(setting: &str) -> &'static str {
+    match setting {
+        "use_allowlist" => "whitelist",
+        "enforce_allowlist" => "enforce_whitelist",
+        _ => unreachable!("allowlist setting is validated by its callers"),
+    }
+}
+
 impl Game<'_> {
     /// `MinecraftServerSettingsServiceImpl.isUsingWhitelist`, `setUsingWhitelist`,
     /// `isEnforceWhitelist` and `setEnforceWhitelist`.
@@ -534,18 +560,8 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            let property = match setting {
-                "use_allowlist" => "whitelist",
-                "enforce_allowlist" => "enforce_whitelist",
-                _ => unreachable!("allowlist setting is validated by its callers"),
-            };
-            crate::config::update(
-                &self.shared.dir,
-                "properties",
-                property,
-                toml::Value::Boolean(value),
-            )
-            .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
+            mirror_allowlist(&self.shared.dir, setting, value)
+                .map_err(|e| (INTERNAL_ERROR, Some(e)))?;
         }
         Ok(reply["value"].clone())
     }
@@ -594,7 +610,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "pause-when-empty-seconds",
@@ -617,7 +633,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "force-gamemode",
@@ -663,7 +679,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "allow-flight",
@@ -686,7 +702,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "hide-online-players",
@@ -709,7 +725,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "enable-status",
@@ -755,7 +771,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "player-idle-timeout",
@@ -778,7 +794,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "server",
                 "max_players",
@@ -801,7 +817,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "world",
                 "game_mode",
@@ -832,7 +848,7 @@ impl Game<'_> {
         }
         if let Some(value) = value {
             let value = reply["value"].as_i64().unwrap_or(i64::from(value));
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "properties",
                 "op-permission-level",
@@ -856,7 +872,7 @@ impl Game<'_> {
         }
         // server.toml's `motd` writes server.properties' at each start: keep the new one there too.
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "server",
                 "motd",
@@ -879,7 +895,7 @@ impl Game<'_> {
             return Err((INTERNAL_ERROR, Some(error.to_owned())));
         }
         if let Some(value) = value {
-            crate::config::update(
+            config::update(
                 &self.shared.dir,
                 "world",
                 "difficulty",
@@ -1212,6 +1228,34 @@ fn ban(who: (&str, Value), reason: &Option<String>, source: &str, expires: Optio
 
 #[cfg(test)]
 mod tests {
+    /// A panel allowlist toggle stores the typed `[server]` setting (which
+    /// becomes vanilla's `white-list`), not an ignored `[properties]` key.
+    #[test]
+    fn an_allowlist_toggle_stores_the_typed_setting() {
+        use horizon_server_launch::config;
+        assert_eq!(super::allowlist_field("use_allowlist"), "whitelist");
+        assert_eq!(
+            super::allowlist_field("enforce_allowlist"),
+            "enforce_whitelist"
+        );
+        let dir = std::env::temp_dir().join(format!("hz-allowlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        super::mirror_allowlist(&dir, "use_allowlist", false).unwrap();
+        let loaded = config::Config::load(&dir).unwrap();
+        assert!(!loaded.server.whitelist, "the typed setting changes");
+        let text = std::fs::read_to_string(dir.join(config::FILE)).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert!(
+            doc.get("properties")
+                .and_then(|p| p.get("whitelist"))
+                .is_none(),
+            "no extra key under [properties]"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_player_id_must_be_a_whole_uuid() {
         use super::player_dto;
@@ -1236,17 +1280,37 @@ mod tests {
 
     use super::*;
 
+    /// `Message.CODEC` reads `translatableParams` with `Codec.STRING.listOf().lenientOptionalFieldOf`: a
+    /// list of strings is the parameters, as plain text; anything else (an entry that is a component or a
+    /// number, or no list) is as if no parameters were sent. Never a selector, score or nbt component that
+    /// tellraw would resolve with the console's rights.
     #[test]
     fn translatable_parameters_are_plain_text() {
-        let message = json!({
-            "translatable": "chat.type.announcement",
-            "translatableParams": ["Server", {"selector": "@e"}, 3],
-        });
+        let component_of = |params: Value| {
+            component(&json!({
+                "translatable": "chat.type.announcement",
+                "translatableParams": params,
+            }))
+            .unwrap()
+        };
         assert_eq!(
-            component(&message).unwrap(),
+            component_of(json!(["Server", "@e"])),
             json!({"translate": "chat.type.announcement",
-                "with": [{"text": "Server"}, {"text": ""}, {"text": ""}]})
+                "with": [{"text": "Server"}, {"text": "@e"}]})
         );
+        // Vanilla's codec gives `translation{key='chat.type.announcement', args=[]}` for each of these.
+        for params in [
+            json!(["Server", {"selector": "@e"}, 3]),
+            json!(["Server", 3]),
+            json!([{"score": {"name": "@s", "objective": "x"}}]),
+            json!("Server"),
+        ] {
+            assert_eq!(
+                component_of(params.clone()),
+                json!({"translate": "chat.type.announcement"}),
+                "{params}"
+            );
+        }
     }
 
     fn shared() -> std::sync::Arc<Shared> {
@@ -1297,6 +1361,39 @@ status-heartbeat-interval=0
             properties.contains("status-heartbeat-interval=-5"),
             "{properties}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heartbeat_update_does_not_replace_unreadable_properties() {
+        let shared = shared();
+        assert!(management::set_heartbeat_seconds(&shared, 15));
+        let toml = shared.dir.join(crate::config::FILE);
+        std::fs::write(&toml, crate::config::TEMPLATE).unwrap();
+        let properties = shared.dir.join(crate::config::PROPERTIES);
+        // These fail to read even as root, but an atomic rename could still replace either.
+        for target in [crate::config::PROPERTIES, "missing.properties"] {
+            std::os::unix::fs::symlink(target, &properties).unwrap();
+
+            let (code, message) = status_heartbeat_interval(&shared, 0).unwrap_err();
+            assert_eq!(code, INTERNAL_ERROR);
+            assert_eq!(management::heartbeat_seconds(&shared), 15);
+            let message = message.unwrap();
+            assert!(
+                message.contains(properties.to_string_lossy().as_ref()),
+                "{message}"
+            );
+            assert_eq!(
+                std::fs::read_link(&properties).unwrap().as_path(),
+                std::path::Path::new(target)
+            );
+            std::fs::remove_file(&properties).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&toml).unwrap(),
+            crate::config::TEMPLATE
+        );
+        std::fs::remove_dir_all(&shared.dir).unwrap();
     }
 
     /// A set to 0 or less with no heartbeat running cancels nothing, so later sets still apply.

@@ -37,20 +37,9 @@ pub(crate) enum ExtraRow {
     Added(usize, usize),
 }
 
-#[cfg(test)]
-thread_local! {
-    /// A test's own pages, instead of the game's registered ones: each test runs on its thread.
-    static TEST_PAGES: std::cell::Cell<Option<&'static [&'static dyn added::Page]>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// The pages crates registered, all places.
 fn pages() -> &'static [&'static dyn added::Page] {
-    #[cfg(test)]
-    if let Some(pages) = TEST_PAGES.get() {
-        return pages;
-    }
-    added::engine::all()
+    crate::options_ui::pages::registered()
 }
 
 /// The sections of this page, by their index among the registered pages.
@@ -119,7 +108,11 @@ fn add_sections(groups: &mut Vec<Group<ExtraRow>>) {
                 } => Row::new(id, lang::get(label), Value::Press),
                 added::Row::Key { label, key } => {
                     let key = crate::keybinds::display_name(&key).plain();
-                    Row::new(id, lang::get(label), Value::Read(key))
+                    Row::new(
+                        id,
+                        lang::get(label),
+                        Value::Binding(Binding::key(crate::options_ui::pages::PAGE_KEY, key)),
+                    )
                 }
                 // A row kind newer than this engine.
                 _ => continue,
@@ -186,7 +179,7 @@ fn zoom_rows(s: &Settings) -> Vec<Row<ExtraRow>> {
     let on = Value::Switch(s.mods.is_on(i));
     let mut rows = vec![Row::new(ExtraRow::Zoom(i), lang::get(ZOOM), on).about(about)];
     let page = installed[i].native.as_ref();
-    if page.is_some_and(|page| !page.keys.is_empty() || !page.buttons.is_empty()) {
+    if page.is_some_and(|page| !page.mappings.is_empty() || !page.settings.is_empty()) {
         let name = lang::get(MOD_SETTINGS);
         rows.push(Row::new(ExtraRow::ZoomSettings(i), name, Value::Press));
     }
@@ -233,6 +226,9 @@ impl Screen for ExtrasScreen {
             }
         }
         add_sections(&mut groups);
+        // A heading whose rows all come from sections (Third person's own name tag) shows only
+        // when a section fills it: the plain executable registers none.
+        groups.retain(|g| !g.rows.is_empty());
         vec![Sheet::new((), lang::get(TITLE), lang::get(ABOUT), groups)]
     }
     fn press(&mut self, s: &mut Settings, row: ExtraRow, back: bool) -> Vec<Output> {
@@ -389,16 +385,27 @@ mod tests {
     fn down_from_the_search_field_lands_on_the_first_row() {
         use crate::{hud::HudBatch, settings_shell::Columns, ui};
         use winit::keyboard::KeyCode as K;
-        let atlas = crate::hud::HudAtlas::build(std::path::Path::new("/nonexistent")).unwrap();
+        let atlas = crate::hud::HudAtlas::build(
+            &crate::resource_source::ResourceSource::directory("/nonexistent".into()),
+        )
+        .unwrap();
         let mut s = Settings::default();
         let mut shell = Shell::<ExtrasScreen>::default();
-        let mut batch = HudBatch::new([1708, 960]);
-        shell.draw(&s, &mut batch, &atlas, (0.0, 0.0), false, None);
+        let mut batch = HudBatch::scratch([1708, 960]);
+        shell.draw_test_frame(
+            &s,
+            &mut batch,
+            &atlas,
+            (0.0, 0.0),
+            false,
+            None,
+            &mut |_, _| {},
+        );
         crate::widgets::end_frame(1);
         let size = (batch.width, batch.height);
         let cols = Columns::of(size.0, size.1).with_note_lines(NOTE_LINES);
-        // The Mods group's note can't take the focus: the first item can.
-        let first = ExtraRow::Item(Item::OwnNameTag);
+        // The first item can take the focus.
+        let first = ExtraRow::Item(Item::SpyglassPolarLook);
         let at = shell.point_at(&s, size, first);
         let [x, y, w, h] = crate::widgets::linked_step(cols.search(), true).unwrap();
         assert!(ui::hovered(at, x, y, w, h));
@@ -417,11 +424,12 @@ mod tests {
     }
 
     /// A section with a switch in the page's Multiplayer group, then a heading of its own with a
-    /// number that steps either way, a note and a volume.
+    /// number that steps either way, a note, a volume and a key.
     struct Section {
         on: std::sync::Mutex<bool>,
         step: std::sync::Mutex<i32>,
         volume: std::sync::Mutex<f32>,
+        key: std::sync::Mutex<String>,
     }
     impl added::Page for Section {
         fn id(&self) -> &'static str {
@@ -449,6 +457,10 @@ mod tests {
                 value: *self.volume.lock().unwrap(),
                 text: Label::Value(String::new()),
             });
+            rows.push(added::Row::Key {
+                label: "test.section.key",
+                key: self.key.lock().unwrap().clone(),
+            });
         }
         fn act(&self, row: usize, act: Act) {
             match (row, act) {
@@ -459,6 +471,7 @@ mod tests {
                 (2, Act::Press) => *self.step.lock().unwrap() += 1,
                 (2, Act::PressBack) => *self.step.lock().unwrap() -= 1,
                 (4, Act::Slide(v)) => *self.volume.lock().unwrap() = v,
+                (5, Act::Bind(key)) => *self.key.lock().unwrap() = key,
                 _ => {}
             }
         }
@@ -487,12 +500,13 @@ mod tests {
             on: false.into(),
             step: 0.into(),
             volume: 0.5.into(),
+            key: "key.keyboard.b".to_owned().into(),
         }));
         let pages: &'static [&'static dyn added::Page] = Box::leak(Box::new([
             &Elsewhere as &dyn added::Page,
             section as &dyn added::Page,
         ]));
-        TEST_PAGES.set(Some(pages));
+        crate::options_ui::pages::set_test_pages(Some(pages));
         section
     }
 
@@ -515,6 +529,7 @@ mod tests {
             ExtraRow::Added(1, 2),
             ExtraRow::Added(1, 3),
             ExtraRow::Added(1, 4),
+            ExtraRow::Added(1, 5),
         ];
         assert_eq!(ids("test.section.heading"), own);
         let all = rows_of(&s);
@@ -556,5 +571,50 @@ mod tests {
         );
         screen.slide(&mut s, ExtraRow::Added(1, 4), 0.25);
         assert_eq!(*section.volume.lock().unwrap(), 0.25);
+    }
+
+    /// A section's key row starts a key wait on click, binds a key or mouse button, and clears on
+    /// Escape, delivering `Act::Bind` to the section page.
+    #[test]
+    fn a_sections_key_row_binds_and_clears_on_escape() {
+        use crate::options_ui::{OptionsUi, pages::PAGE_KEY};
+        use winit::keyboard::KeyCode as K;
+        let section = with_section();
+        let mut s = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.open_at(false, Page::Extras);
+        let atlas = crate::hud::HudAtlas::build(
+            &crate::resource_source::ResourceSource::directory("/nonexistent".into()),
+        )
+        .unwrap();
+        let key_row = ExtraRow::Added(1, 5);
+        let at = ui.extras.point_at(&s, SIZE, key_row);
+        // Clicking the key row starts the bind wait for the section row.
+        ui.click(&mut s, &atlas, at.0, at.1, SIZE, [854, 480], false, false);
+        assert_eq!(ui.selected_key, Some(PAGE_KEY));
+        // Pressing a key delivers `Act::Bind` with its key name.
+        assert_eq!(ui.key(&mut s, &atlas, K::KeyG, None), vec![Event::Changed]);
+        assert_eq!(ui.selected_key, None);
+        assert_eq!(*section.key.lock().unwrap(), "key.keyboard.g");
+        // Clicking again and right-clicking binds the mouse button.
+        let at = ui.extras.point_at(&s, SIZE, key_row);
+        ui.click(&mut s, &atlas, at.0, at.1, SIZE, [854, 480], false, false);
+        assert_eq!(ui.selected_key, Some(PAGE_KEY));
+        assert_eq!(
+            ui.click(&mut s, &atlas, at.0, at.1, SIZE, [854, 480], false, true),
+            vec![Event::Changed]
+        );
+        assert_eq!(ui.selected_key, None);
+        assert_eq!(*section.key.lock().unwrap(), "key.mouse.right");
+        // Clicking again and pressing Escape clears the binding.
+        let at = ui.extras.point_at(&s, SIZE, key_row);
+        ui.click(&mut s, &atlas, at.0, at.1, SIZE, [854, 480], false, false);
+        assert_eq!(ui.selected_key, Some(PAGE_KEY));
+        assert_eq!(
+            ui.key(&mut s, &atlas, K::Escape, None),
+            vec![Event::Changed]
+        );
+        assert_eq!(ui.selected_key, None);
+        assert_eq!(*section.key.lock().unwrap(), "key.keyboard.unknown");
     }
 }

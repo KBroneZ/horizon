@@ -14,23 +14,30 @@
 //!
 //! The platform registries (docs/layers.md, "Platform registries") have the same shape:
 //! [`settings`] for the settings each crate keeps in its own lines, [`pages`] for its settings
-//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text.
+//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text,
+//! [`input`] for the factory of the game's input source, [`glyphs`] for the provider of its
+//! controller glyphs.
 #![forbid(unsafe_code)]
 
+pub mod actions;
+pub mod glyphs;
 pub mod hud;
+pub mod input;
 pub mod lang;
+pub mod mod_links;
 pub mod pages;
 pub mod perf;
 pub mod players;
 mod registry;
 pub mod settings;
+pub mod title;
 pub mod tunnel;
 
 use registry::Registry;
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a crate above the engine hears from the game. Every method has an empty default:
 /// implement only those you need. Hooks run on the game's thread (the render thread) unless a
@@ -40,6 +47,11 @@ pub trait Hooks: Sync {
     /// the first frame. Not for a dedicated server, a benchmark, an offscreen run or a run that
     /// quits by itself or that horizon-ctl drives (those start in a source checkout).
     fn started(&self, _game: &Started<'_>) {}
+
+    /// The name this run plays under (the signed-in account, `--name`, or the offline name kept
+    /// next to options.txt): a hook that keeps what names the player — a crash report — scrubs it
+    /// out wherever it appears. Called when the name is read, on the game's thread.
+    fn player_name(&self, _name: &str) {}
 
     /// The world this window plays was opened to LAN or to friends (`true`), or no longer is
     /// (`false`). Called when it changes, not every frame.
@@ -145,6 +157,103 @@ pub trait Hooks: Sync {
     fn get_the_game(&self) -> Option<GetTheGame> {
         None
     }
+
+    /// Whether the player whose turn it is sees their own name over their head in third person,
+    /// as other players see it (Horizon's own name tag). Asked each frame name tags are drawn;
+    /// the engine shows it when any hook says so, and still never in first person, asleep, as a
+    /// spectator or while invisible.
+    fn own_name_tag(&self) -> bool {
+        false
+    }
+
+    /// This window starts connecting to a multiplayer server (the server list, a direct
+    /// connection, a Realm, a LAN world). Not single player's own server.
+    fn connecting(&self, _server: &Server<'_>) {}
+
+    /// The server let the player in.
+    fn joined(&self) {}
+
+    /// The player left the server on purpose: nothing to retry.
+    fn left(&self) {}
+
+    /// The connection ended without the player leaving it (lost, closed, kicked, refused). A hook
+    /// may plan another attempt: the engine shows its countdown on the Disconnected screen, with
+    /// Cancel, and connects again when it is due. Every hook hears the end; the first plan wins.
+    fn ended(&self, _end: &Ended<'_>) -> Option<Reconnect> {
+        None
+    }
+
+    /// Whether this window's own worlds (single-player and hosted LAN) offer `/pregen`, with its
+    /// cheat and permission checks (Horizon's chunk pregeneration). Asked when such a world opens
+    /// and after the player changes a setting; `--pregen` offers it for the whole run anyway.
+    fn pregen_command(&self) -> bool {
+        false
+    }
+}
+
+/// What [`Hooks::connecting`] gets.
+#[non_exhaustive]
+pub struct Server<'a> {
+    /// As the player gave it (`host[:port]`).
+    pub address: &'a str,
+    /// The player name the connection uses.
+    pub name: &'a str,
+    /// Found on the local network.
+    pub lan: bool,
+}
+
+impl<'a> Server<'a> {
+    pub fn new(address: &'a str, name: &'a str, lan: bool) -> Self {
+        Self { address, name, lan }
+    }
+}
+
+/// What [`Hooks::ended`] gets.
+#[non_exhaustive]
+pub struct Ended<'a> {
+    /// The reason shown on the Disconnected screen.
+    pub reason: &'a str,
+    /// Its translation key, when it has one (`disconnect.timeout`, `multiplayer.disconnect.kicked`).
+    pub key: Option<&'a str>,
+    /// The server sent it (a disconnect packet), rather than the connection failing.
+    pub from_server: bool,
+}
+
+impl<'a> Ended<'a> {
+    pub fn new(reason: &'a str, key: Option<&'a str>, from_server: bool) -> Self {
+        Self {
+            reason,
+            key,
+            from_server,
+        }
+    }
+}
+
+/// Another attempt at a server, planned by [`Hooks::ended`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reconnect {
+    pub address: String,
+    pub name: String,
+    pub lan: bool,
+    /// When to connect.
+    pub at: Instant,
+    /// This attempt, 1-based, of `attempts`.
+    pub attempt: usize,
+    pub attempts: usize,
+}
+
+impl Reconnect {
+    /// Whole seconds left, rounded up.
+    pub fn seconds_left(&self, now: Instant) -> u64 {
+        let left = self.at.saturating_duration_since(now);
+        left.as_secs() + u64::from(left.subsec_nanos() > 0)
+    }
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.at
+    }
+    /// The translation key of the Disconnected screen's countdown line; its arguments are
+    /// [`Self::seconds_left`], `attempt` and `attempts`.
+    pub const TEXT_KEY: &'static str = "horizon.multiplayer.reconnecting";
 }
 
 /// What [`Hooks::get_the_game`] answers. The texts are translation keys of the game's own strings
@@ -205,6 +314,8 @@ pub enum Dimension {
     Overworld,
     Nether,
     End,
+    /// A custom dimension, with no private identifier published.
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,16 +504,25 @@ pub mod engine {
     /// registration ends.
     pub fn seal() {
         all();
+        crate::actions::all();
         crate::settings::all();
         crate::pages::engine::all();
         crate::hud::engine::all();
         crate::lang::all();
+        crate::title::engine::all();
     }
 
     /// [`Hooks::started`].
     pub fn started(game: &Started<'_>) {
         for hooks in all() {
             hooks.started(game);
+        }
+    }
+
+    /// [`Hooks::player_name`].
+    pub fn player_name(name: &str) {
+        for hooks in all() {
+            hooks.player_name(name);
         }
     }
 
@@ -577,6 +697,49 @@ pub mod engine {
     pub fn get_the_game() -> Option<GetTheGame> {
         all().iter().find_map(|hooks| hooks.get_the_game())
     }
+
+    /// [`Hooks::own_name_tag`]: whether any hook says so.
+    pub fn own_name_tag() -> bool {
+        all().iter().any(|hooks| hooks.own_name_tag())
+    }
+
+    /// [`Hooks::connecting`].
+    pub fn connecting(server: &Server<'_>) {
+        for hooks in all() {
+            hooks.connecting(server);
+        }
+    }
+
+    /// [`Hooks::joined`].
+    pub fn joined() {
+        for hooks in all() {
+            hooks.joined();
+        }
+    }
+
+    /// [`Hooks::left`].
+    pub fn left() {
+        for hooks in all() {
+            hooks.left();
+        }
+    }
+
+    /// [`Hooks::ended`]: every hook hears it, and the first plan is the one kept.
+    pub fn ended(end: &Ended<'_>) -> Option<Reconnect> {
+        let mut plan = None;
+        for hooks in all() {
+            let mine = hooks.ended(end);
+            if plan.is_none() {
+                plan = mine;
+            }
+        }
+        plan
+    }
+
+    /// [`Hooks::pregen_command`]: whether any hook says so.
+    pub fn pregen_command() -> bool {
+        all().iter().any(|hooks| hooks.pregen_command())
+    }
 }
 
 #[cfg(test)]
@@ -623,8 +786,15 @@ mod tests {
                 .unwrap()
                 .push(format!("played {}{}", frame.ms, step.unwrap_or_default()));
         }
+        fn shutdown(&self) {
+            self.0.lock().unwrap().push("shutdown".into());
+        }
         fn activity(&self, now: Activity) {
             self.0.lock().unwrap().push(format!("{now:?}"));
+        }
+        fn ended(&self, end: &Ended<'_>) -> Option<Reconnect> {
+            self.0.lock().unwrap().push(format!("ended {}", end.reason));
+            None
         }
         fn get_the_game(&self) -> Option<GetTheGame> {
             Some(GetTheGame {
@@ -803,12 +973,31 @@ mod tests {
     struct Silent;
     impl Hooks for Silent {}
 
+    /// Plans an attempt numbered by its field.
+    struct Planner(usize);
+    impl Hooks for Planner {
+        fn ended(&self, end: &Ended<'_>) -> Option<Reconnect> {
+            Some(Reconnect {
+                address: end.reason.to_owned(),
+                name: String::new(),
+                lan: false,
+                at: Instant::now(),
+                attempt: self.0,
+                attempts: 5,
+            })
+        }
+    }
+    static FIRST: Planner = Planner(1);
+    static SECOND: Planner = Planner(2);
+
     static RECORDER: Recorder = Recorder(StdMutex::new(Vec::new()));
 
     #[test]
     fn registered_hooks_hear_the_game_and_late_ones_are_refused() {
         register(&RECORDER).unwrap();
         register(&Silent).unwrap();
+        register(&FIRST).unwrap();
+        register(&SECOND).unwrap();
         engine::started(&Started::new("0.2.31", std::path::Path::new("game")));
         // Changes only: the same state every frame is said once.
         for open in [false, true, true, true, false, false] {
@@ -837,6 +1026,9 @@ mod tests {
         for now in [Activity::Menus, Activity::Menus, world, world] {
             engine::activity(now);
         }
+        // Every hook hears the end; the first plan registered is the one kept.
+        let plan = engine::ended(&Ended::new("lost", None, false)).unwrap();
+        assert_eq!((plan.address.as_str(), plan.attempt), ("lost", 1));
         engine::shutdown();
         assert!(engine::any());
         assert_eq!(
@@ -888,6 +1080,8 @@ mod tests {
                 "benchmarked v0.2.31 {}",
                 "Menus",
                 "World { play: Singleplayer, dimension: Nether, mode: Creative }",
+                "ended lost",
+                "shutdown",
                 "frame 4"
             ]
         );

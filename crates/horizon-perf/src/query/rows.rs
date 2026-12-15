@@ -59,9 +59,9 @@ pub struct SpanRow {
     pub seen: Vec<Option<u64>>,
 }
 
-/// A span of a tick: name, depth, wall ms, cpu ms.
+/// A span of a tick: name, depth, wall ms, cpu ms (`None` when unmeasured).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TickSpanRow(pub String, pub u32, pub f64, pub f64);
+pub struct TickSpanRow(pub String, pub u32, pub f64, pub Option<f64>);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +69,7 @@ pub struct TickRow {
     pub id: String,
     pub t: f64,
     pub wall_ms: f64,
-    pub cpu_ms: f64,
+    pub cpu_ms: Option<f64>,
     pub before_capture: bool,
     pub complete: bool,
     pub spans: Vec<TickSpanRow>,
@@ -470,6 +470,8 @@ pub struct OverheadInfo {
     pub dropped_samples: u64,
     pub dropped_messages: u64,
     pub timeline_stopped_t: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_cpu_hz: Option<f64>,
 }
 
 /// A benchmark report embedded in the capture, read back as the report holds it.
